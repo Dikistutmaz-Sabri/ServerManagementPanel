@@ -60,6 +60,8 @@ export async function POST(request: Request) {
     type: "svg",
     margin: 1,
     errorCorrectionLevel: "M",
+    // Boyutsuz SVG, içeriğe göre daralan kutusunda sıfıra büzülüyordu.
+    width: 200,
   });
 
   return Response.json({ secret: enrollment.secret, uri: enrollment.uri, qrSvg });
