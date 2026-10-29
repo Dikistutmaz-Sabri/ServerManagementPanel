@@ -1,7 +1,8 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import { listTables, tableStructure, testConnection } from "@/lib/dbadmin";
-import { discoverDatabases, importDiscovered } from "@/lib/dbadmin/discovery";
+import { buildInventory } from "@/lib/dbadmin/exec/inventory";
 import {
   connectionSecrets,
   createConnection,
@@ -12,6 +13,8 @@ import {
   listSavedQueries,
   markConnection,
   saveQuery,
+  setInstanceCredentials,
+  setWritable,
   updateConnection,
   validateConnection,
   type ConnectionInput,
@@ -33,18 +36,26 @@ function parseInput(body: Record<string, unknown>): ConnectionInput {
 }
 
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "db.read");
+  const guard = await guardHostApi(request, "db.read", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const url = new URL(request.url);
   const mode = url.searchParams.get("mode");
   const id = Number(url.searchParams.get("id") ?? 0);
 
+  if (mode === "inventory") {
+    return Response.json(await buildInventory());
+  }
+
   if (mode === "tables" || mode === "structure") {
-    const connection = connectionSecrets(id);
+    const found = connectionSecrets(id);
+    // Envanterde seçilen veritabanı bağlantınınkinin yerine geçer.
+    const database = url.searchParams.get("database");
+    const connection = found && database !== null ? { ...found, database } : found;
     if (!connection) {
       return Response.json(
-        { error: "Bağlantı bulunamadı ya da parolası çözülemedi (MASTER_KEY değişmiş olabilir)." },
+        { error: serverT("api.db.connectionOrPasswordMaster") },
         { status: 400 },
       );
     }
@@ -62,14 +73,10 @@ export async function GET(request: Request) {
       });
     } catch (error) {
       return Response.json(
-        { error: error instanceof Error ? error.message : "okunamadı" },
+        { error: error instanceof Error ? error.message : serverT("api.unreadable") },
         { status: 400 },
       );
     }
-  }
-
-  if (mode === "discover") {
-    return Response.json({ discovered: await discoverDatabases() });
   }
 
   return Response.json({
@@ -82,21 +89,22 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   // Bağlantı tanımlamak yazma yetkisi değil ama yapılandırma değişikliği;
   // `db.read` yeterli sayılmıyor.
-  const guard = await guardApi(request, "db.write");
+  const guard = await guardHostApi(request, "db.write", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const action = String(body.action ?? "create");
 
   if (action === "test") {
     const connection = connectionSecrets(Number(body.id ?? 0));
-    if (!connection) return Response.json({ error: "Bağlantı bulunamadı." }, { status: 404 });
+    if (!connection) return Response.json({ error: serverT("api.notFound.connection") }, { status: 404 });
 
     const outcome = await testConnection(connection);
     markConnection(connection.id, outcome.ok, outcome.ok ? "" : outcome.message);
@@ -114,19 +122,39 @@ export async function POST(request: Request) {
     return Response.json({ ...outcome, connections: listConnections() });
   }
 
-  if (action === "import") {
-    const outcome = await importDiscovered(String(body.container ?? ""));
-    if (!outcome.ok) return Response.json({ error: outcome.error }, { status: 400 });
-
+  if (action === "credentials") {
+    // Envanter sunucusunun kimliği; boş kullanıcı "kendiliğinden bul"a döner.
+    const id = Number(body.id ?? 0);
+    if (!setInstanceCredentials(id, String(body.username ?? ""), String(body.password ?? ""))) {
+      return Response.json({ error: serverT("api.notFound.connection") }, { status: 404 });
+    }
     audit({
       userId: guard.session.user.id,
       username: guard.session.user.username,
-      action: "db.import",
+      action: "db.connection.credentials",
       targetType: "db_connection",
-      targetId: String(body.container ?? ""),
+      targetId: String(id),
+      detail: String(body.username ?? "") || "auto",
       result: "ok",
     });
+    return Response.json({ ok: true, connections: listConnections() });
+  }
 
+  if (action === "writable") {
+    const id = Number(body.id ?? 0);
+    const writable = Boolean(body.writable);
+    if (!setWritable(id, writable)) {
+      return Response.json({ error: serverT("api.notFound.connection") }, { status: 404 });
+    }
+    audit({
+      userId: guard.session.user.id,
+      username: guard.session.user.username,
+      action: "db.connection.update",
+      targetType: "db_connection",
+      targetId: String(id),
+      detail: writable ? serverT("api.db.writable") : serverT("api.db.readOnly"),
+      result: "ok",
+    });
     return Response.json({ ok: true, connections: listConnections() });
   }
 
@@ -157,7 +185,7 @@ export async function POST(request: Request) {
     action: "db.connection.create",
     targetType: "db_connection",
     targetId: String(id),
-    detail: `${input.name} (${input.engine}) · ${input.writable ? "YAZILABİLİR" : "salt-okunur"}`,
+    detail: `${input.name} (${input.engine}) · ${input.writable ? serverT("api.db.writable") : serverT("api.db.readOnly")}`,
     result: "ok",
   });
 
@@ -165,23 +193,24 @@ export async function POST(request: Request) {
 }
 
 export async function PATCH(request: Request) {
-  const guard = await guardApi(request, "db.write");
+  const guard = await guardHostApi(request, "db.write", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const id = Number(body.id ?? 0);
   const input = parseInput(body);
-  const problem = validateConnection(input);
+  const problem = validateConnection(input, id);
   if (problem) return Response.json({ error: problem }, { status: 400 });
 
   if (!updateConnection(id, input)) {
-    return Response.json({ error: "Bağlantı bulunamadı." }, { status: 404 });
+    return Response.json({ error: serverT("api.notFound.connection") }, { status: 404 });
   }
 
   audit({
@@ -191,7 +220,7 @@ export async function PATCH(request: Request) {
     targetType: "db_connection",
     targetId: String(id),
     // Yazma yetkisinin açılması özellikle kayda değer.
-    detail: `${input.name} · ${input.writable ? "YAZILABİLİR" : "salt-okunur"}`,
+    detail: `${input.name} · ${input.writable ? serverT("api.db.writable") : serverT("api.db.readOnly")}`,
     result: "ok",
   });
 
@@ -199,12 +228,13 @@ export async function PATCH(request: Request) {
 }
 
 export async function DELETE(request: Request) {
-  const guard = await guardApi(request, "db.write");
+  const guard = await guardHostApi(request, "db.write", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const id = Number(new URL(request.url).searchParams.get("id") ?? 0);
   if (!deleteConnection(id)) {
-    return Response.json({ error: "Bağlantı bulunamadı." }, { status: 404 });
+    return Response.json({ error: serverT("api.notFound.connection") }, { status: 404 });
   }
 
   audit({

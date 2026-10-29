@@ -1,6 +1,9 @@
 import "server-only";
+import { serverT } from "@/lib/i18n/runtime";
 
 import { SEVERITY_ORDER, isSeverity, type ChannelStatus, type Severity } from "@/lib/alerts/types";
+import { currentHostIdOrNull } from "@/lib/hosts/context";
+import { getHost, listHosts } from "@/lib/hosts/store";
 import { getBool, getString } from "@/lib/settings";
 import { findChannel, notifyChannels } from "./channels";
 import type { NotifyMessage } from "./types";
@@ -48,6 +51,20 @@ export function hasUsableChannel(severity: Severity): boolean {
 }
 
 /**
+ * Birden fazla sunucu varken başlığın önüne mesajın ait olduğu sunucunun adı
+ * eklenir (`[web-01] CPU yüksek`): telefona düşen bildirimden hangi makinede
+ * olduğu anlaşılsın. Sunucu, gönderimin yapıldığı bağlamdan (`currentHostId`)
+ * gelir — alarm ve olay işleri her sunucu için kendi bağlamında çalışıyor.
+ * Tek sunuculu kurulumda başlık değişmez.
+ */
+function withHostName(message: NotifyMessage): NotifyMessage {
+  if (listHosts().length < 2) return message;
+  const hostId = currentHostIdOrNull();
+  const name = hostId === null ? null : getHost(hostId)?.name;
+  return name ? { ...message, title: `[${name}] ${message.title}` } : message;
+}
+
+/**
  * Mesajı uygun tüm kanallara gönderir.
  *
  * Kanallar PARALEL denenir ve biri patlarsa diğerleri etkilenmez: Telegram
@@ -59,6 +76,7 @@ export async function dispatch(
   filterSeverity: Severity = message.severity,
 ): Promise<DispatchResult> {
   const result: DispatchResult = { sent: [], failed: {}, skipped: [] };
+  const outgoing = withHostName(message);
 
   const targets = notifyChannels.filter((channel) => {
     if (!getBool(`notify.${channel.key}.enabled`)) return false;
@@ -77,11 +95,11 @@ export async function dispatch(
   await Promise.all(
     targets.map(async (channel) => {
       try {
-        await channel.send(message);
+        await channel.send(outgoing);
         result.sent.push(channel.key);
       } catch (error) {
         result.failed[channel.key] =
-          error instanceof Error ? error.message : "bilinmeyen hata";
+          error instanceof Error ? error.message : serverT("api.unknownError");
       }
     }),
   );
@@ -92,7 +110,7 @@ export async function dispatch(
 /** Ayarlar doğru mu diye tek kanala deneme gönderir. */
 export async function sendTest(key: string): Promise<{ ok: boolean; error?: string }> {
   const channel = findChannel(key);
-  if (!channel) return { ok: false, error: "bilinmeyen kanal" };
+  if (!channel) return { ok: false, error: serverT("notify.unknownChannel") };
 
   const problem = channel.problem();
   if (problem) return { ok: false, error: problem };
@@ -100,13 +118,15 @@ export async function sendTest(key: string): Promise<{ ok: boolean; error?: stri
   try {
     await channel.send({
       severity: "info",
-      title: "Sunucu Paneli — deneme bildirimi",
-      detail:
-        "Bu bir testtir. Bu mesajı gördüysen kanal ayarları doğru ve alarmlar buraya düşecek.",
+      title: serverT("notifyLib.testTitle"),
+      detail: serverT("notifyLib.testDetail"),
     });
     return { ok: true };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : "bilinmeyen hata" };
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : serverT("console.unknownError"),
+    };
   }
 }
 

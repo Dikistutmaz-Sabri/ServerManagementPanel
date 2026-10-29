@@ -1,11 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Copy, Download, Save } from "lucide-react";
+import { AlertTriangle, Copy, Download, RefreshCcw, Save } from "lucide-react";
 
 import { readCsrfToken, Section } from "./shared";
 import { CSRF_HEADER } from "@/lib/auth/types";
 import type { Finding } from "@/lib/compose/checks";
+import { useT } from "@/lib/i18n/client";
+import { Rich } from "@/lib/i18n/rich";
+import { copyText } from "@/lib/client/clipboard";
 
 /**
  * Container'dan compose üretme sekmesi (M3.31).
@@ -15,6 +18,12 @@ import type { Finding } from "@/lib/compose/checks";
  * Bu sekme özrün yerine bir çıkış yolu koyuyor — dosyayı üretip yığın olarak
  * kaydeden kullanıcı, container'ı panelin geri kalanının yönetebildiği bir
  * şeye çeviriyor.
+ *
+ * Dosya DÜZENLENEBİLİR: Docker çalışan bir container'ın ortamını ya da
+ * bağlamalarını değiştirmeye izin vermediği için compose dışı bir container'ı
+ * değiştirmenin yolu, dosyayı düzenleyip container'ı onunla yeniden
+ * oluşturmak ("Bu dosyayla yeniden oluştur"). Eski container silinmiyor,
+ * yeniden adlandırılıp durduruluyor; kurulum başarısız olursa geri geliyor.
  */
 
 type Payload = {
@@ -34,16 +43,21 @@ export function GenerateTab({
   containerId,
   containerName,
   canInstall,
+  canReplace,
 }: {
   containerId: string;
   containerName: string;
   /** `apps.install` izni — yoksa yalnızca kopyalama ve indirme sunuluyor. */
   canInstall: boolean;
+  /** `apps.install` + `docker.action`: container'ı dosyayla yeniden oluşturma. */
+  canReplace: boolean;
 }) {
+  const t = useT();
   const [env, setEnv] = useState<"user" | "all">("user");
   const [data, setData] = useState<Payload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [yaml, setYaml] = useState("");
   const [saveResult, setSaveResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   /*
@@ -54,12 +68,13 @@ export function GenerateTab({
   const apply = useCallback((payload: Payload & { error?: string }, ok: boolean) => {
     if (ok) {
       setData(payload);
+      setYaml(payload.yaml);
       setError(null);
     } else {
-      setError(payload.error ?? "Compose üretilemedi.");
+      setError(payload.error ?? t("docker.generate.failed"));
       setData(null);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -72,24 +87,20 @@ export function GenerateTab({
         );
         apply(await response.json(), response.ok);
       } catch (fetchError) {
-        if ((fetchError as Error)?.name !== "AbortError") setError("Sunucuya ulaşılamadı.");
+        if ((fetchError as Error)?.name !== "AbortError") setError(t("common.errors.network"));
       }
     })();
 
     return () => controller.abort();
-  }, [containerId, env, apply]);
+  }, [containerId, env, apply, t]);
 
-  async function save() {
+  async function save(replace = false) {
     if (!data) return;
+    if (replace && !confirm(t("docker.generate.replaceConfirm", { name: containerName }))) return;
 
     // Yığın adı servis adından öneriliyor ama kullanıcıya SORULUYOR: dizin adı
     // /opt/stacks altında kalıcı ve sonradan değiştirmek yığını taşımak demek.
-    const name = prompt(
-      "Yığın adı (küçük harf, rakam ve tire):\n\n" +
-        "Dosya /opt/stacks/<ad>/docker-compose.yml olarak yazılır ve `compose up` çalıştırılır. " +
-        "Var olan bir dizinin üzerine ASLA yazılmaz.",
-      data.serviceName,
-    );
+    const name = prompt(t("docker.generate.stackPrompt"), data.serviceName);
     if (!name) return;
 
     setSaving(true);
@@ -100,7 +111,7 @@ export function GenerateTab({
         {
           method: "POST",
           headers: { "content-type": "application/json", [CSRF_HEADER]: readCsrfToken() },
-          body: JSON.stringify({ name, compose: data.yaml }),
+          body: JSON.stringify({ name, compose: yaml, replace }),
         },
       );
       const payload = (await response.json()) as {
@@ -110,11 +121,11 @@ export function GenerateTab({
       };
       setSaveResult(
         response.ok
-          ? { ok: true, text: payload.message ?? "Yığın kuruldu." }
-          : { ok: false, text: payload.error ?? "Kurulum başarısız." },
+          ? { ok: true, text: payload.message ?? t("docker.generate.installed") }
+          : { ok: false, text: payload.error ?? t("docker.generate.installFailed") },
       );
     } catch {
-      setSaveResult({ ok: false, text: "Sunucuya ulaşılamadı." });
+      setSaveResult({ ok: false, text: t("common.errors.network") });
     } finally {
       setSaving(false);
     }
@@ -122,7 +133,7 @@ export function GenerateTab({
 
   function download() {
     if (!data) return;
-    const blob = new Blob([data.yaml], { type: "text/yaml;charset=utf-8" });
+    const blob = new Blob([yaml], { type: "text/yaml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -133,20 +144,20 @@ export function GenerateTab({
 
   return (
     <div className="space-y-3">
-      <Section title="Compose üret">
+      <Section title={t("docker.generate.title")}>
         <p className="text-xs text-subtle">
-          <strong className="text-ink">{containerName}</strong> bir compose yığınına ait değil,
-          bu yüzden düzenlenecek bir dosyası yok. Aşağıdaki dosya container&apos;ın şu anki
-          yapılandırmasından üretildi; yığın olarak kaydedersen port, ağ ve ortam
-          düzenleyicileri bu container için de açılır.
+          <Rich
+            text={t("docker.generate.intro")}
+            values={{ name: <strong className="text-ink">{containerName}</strong> }}
+          />
         </p>
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <span className="text-xs text-subtle">Ortam değişkenleri:</span>
+          <span className="text-xs text-subtle">{t("docker.generate.envLabel")}</span>
           {(
             [
-              ["user", "Yalnızca kendi verdiklerim"],
-              ["all", "Hepsi (imajınkiler dahil)"],
+              ["user", t("docker.generate.envUser")],
+              ["all", t("docker.generate.envAll")],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -164,19 +175,18 @@ export function GenerateTab({
           ))}
         </div>
         <p className="mt-1.5 text-[11px] text-subtle">
-          &quot;Hepsi&quot; imajın kendi varsayılanlarını da dosyaya yazar. Bu değerler imaj
-          güncellendiğinde eskide donar — gerçekten gerekmedikçe ilk seçenek doğru olan.
+          {t("docker.generate.envNote")}
         </p>
       </Section>
 
       {error && <p className="text-sm text-danger">{error}</p>}
-      {!error && !data && <p className="text-sm text-subtle">üretiliyor…</p>}
+      {!error && !data && <p className="text-sm text-subtle">{t("docker.generate.generating")}</p>}
 
       {data && data.warnings.length > 0 && (
         <div className="rounded-lg border border-warn/40 bg-surface px-4 py-3">
           <p className="flex items-center gap-1.5 text-sm font-medium text-warn">
             <AlertTriangle className="size-3.5" aria-hidden />
-            Taşınamayan ya da dikkat isteyen şeyler
+            {t("docker.generate.warningsTitle")}
           </p>
           <ul className="mt-1.5 space-y-1 text-xs text-subtle">
             {data.warnings.map((entry) => (
@@ -187,13 +197,13 @@ export function GenerateTab({
       )}
 
       {data && data.findings.length > 0 && (
-        <Section title="Ön kontrol">
+        <Section title={t("docker.generate.precheck")}>
           <ul className="space-y-1 text-xs">
             {data.findings.map((finding, index) => (
               <li key={`${finding.title}-${index}`} className={SEVERITY_STYLE[finding.severity]}>
                 · <strong>{finding.title}</strong>
                 {finding.line !== undefined && (
-                  <span className="text-subtle"> (satır {finding.line})</span>
+                  <span className="text-subtle"> {t("docker.generate.line", { line: finding.line })}</span>
                 )}{" "}
                 <span className="text-subtle">{finding.detail}</span>
               </li>
@@ -208,29 +218,51 @@ export function GenerateTab({
           action={
             <div className="flex flex-wrap items-center gap-1.5">
               <SmallButton
-                onClick={() => void navigator.clipboard?.writeText(data.yaml)}
+                onClick={() => void copyText(yaml)}
                 icon={<Copy className="size-3" />}
-                label="Kopyala"
+                label={t("common.actions.copy")}
               />
               <SmallButton
                 onClick={download}
                 icon={<Download className="size-3" />}
-                label="İndir"
+                label={t("docker.generate.download")}
               />
               {canInstall && (
                 <SmallButton
                   onClick={() => void save()}
                   disabled={saving}
                   icon={<Save className="size-3" />}
-                  label={saving ? "kuruluyor…" : "Yığın olarak kaydet"}
+                  label={saving ? t("docker.generate.installing") : t("docker.generate.saveAsStack")}
+                />
+              )}
+              {canReplace && (
+                <SmallButton
+                  onClick={() => void save(true)}
+                  disabled={saving}
+                  icon={<RefreshCcw className="size-3" />}
+                  label={t("docker.generate.replace")}
                 />
               )}
             </div>
           }
         >
-          <pre className="max-h-96 overflow-auto rounded-md border border-line bg-canvas p-3 font-mono text-[11px] leading-relaxed">
-            {data.yaml}
-          </pre>
+          <textarea
+            value={yaml}
+            onChange={(event) => setYaml(event.target.value)}
+            spellCheck={false}
+            rows={18}
+            aria-label="docker-compose.yml"
+            className="block max-h-[60vh] min-h-48 w-full resize-y rounded-md border border-line bg-canvas p-3 font-mono text-[11px] leading-relaxed outline-none focus:border-brand"
+          />
+          {yaml !== data.yaml && (
+            <button
+              type="button"
+              onClick={() => setYaml(data.yaml)}
+              className="mt-1 text-[11px] text-subtle underline underline-offset-2 hover:text-ink"
+            >
+              {t("docker.generate.revert")}
+            </button>
+          )}
 
           {saveResult && (
             <p className={`mt-2 text-xs ${saveResult.ok ? "text-ok" : "text-danger"}`}>
@@ -239,9 +271,12 @@ export function GenerateTab({
           )}
 
           <p className="mt-2 text-[11px] text-subtle">
-            Kaydetmek yeni bir yığın kurar; <strong className="text-ink">bu container&apos;ı
-            kaldırmaz</strong>. İkisi aynı portu dinlediği için yeni yığın önce hata verir —
-            eskisini durdurup sonra kurmak ya da üretilen dosyada portu değiştirmek gerekiyor.
+            <Rich
+              text={t("docker.generate.saveNote")}
+              values={{
+                strong: <strong className="text-ink">{t("docker.generate.saveNoteStrong")}</strong>,
+              }}
+            />
           </p>
         </Section>
       )}

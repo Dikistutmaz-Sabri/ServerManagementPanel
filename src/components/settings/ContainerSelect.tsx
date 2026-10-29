@@ -3,14 +3,14 @@
 import { useEffect, useState } from "react";
 import { Check } from "lucide-react";
 import type { DockerOverview } from "@/lib/docker/types";
+import { useT } from "@/lib/i18n/client";
 
 /**
  * Docker container adı seçicileri (M3.45).
  *
  * Üç ayrı ekranda aynı hata yaşanıyordu: container adı ELLE yazılıyor,
- * yazım hatası sessizce yutuluyordu. `proxy.caddy_container` yanlışsa
- * yapılandırma yazılıyor ama reload hiç çalışmıyor; `logs.sources` yanlışsa
- * log toplama o kaynağı sessizce atlıyor.
+ * yazım hatası sessizce yutuluyordu. `logs.sources` yanlışsa log toplama o
+ * kaynağı sessizce atlıyor.
  *
  * Liste `/api/docker`den geliyor — panelin başka her yerde kullandığı uç.
  * `docker.view` izni yoksa (ya da Docker erişilemiyorsa) alan düz metin
@@ -45,7 +45,7 @@ export function useContainerNames(): { names: string[] | null; failed: boolean }
         const payload = (await response.json()) as DockerOverview;
         cached = payload.containers
           .map((container) => container.name)
-          .sort((a, b) => a.localeCompare(b, "tr"));
+          .sort((a, b) => a.localeCompare(b));
         setNames(cached);
       } catch (error) {
         if ((error as Error)?.name !== "AbortError") setFailed(true);
@@ -56,58 +56,6 @@ export function useContainerNames(): { names: string[] | null; failed: boolean }
   }, []);
 
   return { names, failed };
-}
-
-/** Tek container adı (ör. Caddy container'ı). */
-export function ContainerSelect({
-  value,
-  disabled,
-  onCommit,
-  allowEmpty = false,
-}: {
-  value: string;
-  disabled: boolean;
-  onCommit: (value: string) => void;
-  allowEmpty?: boolean;
-}) {
-  const { names, failed } = useContainerNames();
-
-  if (failed || (names && names.length === 0)) {
-    return (
-      <input
-        value={value}
-        disabled={disabled}
-        onChange={(e) => onCommit(e.target.value)}
-        className={`${inputClass} font-mono sm:w-56`}
-      />
-    );
-  }
-
-  if (!names) {
-    return <span className={`${inputClass} text-subtle sm:w-56`}>yükleniyor…</span>;
-  }
-
-  // Kayıtlı ad listede yoksa seçenek olarak eklenir: container durdurulmuş
-  // olabilir ya da henüz kurulmamış olabilir; select'in onu sessizce başka
-  // bir container'a çevirmesi, reload'ın yanlış yere gitmesi demek.
-  const known = names.includes(value);
-
-  return (
-    <select
-      value={value}
-      disabled={disabled}
-      onChange={(e) => onCommit(e.target.value)}
-      className={`${inputClass} font-mono sm:w-56`}
-    >
-      {allowEmpty && <option value="">— seçilmedi —</option>}
-      {!known && value !== "" && <option value={value}>{value} (listede yok)</option>}
-      {names.map((name) => (
-        <option key={name} value={name}>
-          {name}
-        </option>
-      ))}
-    </select>
-  );
 }
 
 /**
@@ -131,6 +79,7 @@ export function ContainerMultiSelect({
   /** Hiçbiri seçilmediğinde ne olduğunu anlatan cümle. */
   emptyMeans?: string;
 }) {
+  const t = useT();
   const { names, failed } = useContainerNames();
 
   const selected = value
@@ -144,14 +93,16 @@ export function ContainerMultiSelect({
         value={value}
         disabled={disabled}
         onChange={(e) => onCommit(e.target.value)}
-        placeholder="virgülle ayrılmış adlar"
+        placeholder={t("containerSelect.commaSeparated")}
         className={`${inputClass} font-mono sm:w-72`}
       />
     );
   }
 
   if (!names) {
-    return <span className={`${inputClass} text-subtle sm:w-72`}>yükleniyor…</span>;
+    return (
+      <span className={`${inputClass} text-subtle sm:w-72`}>{t("common.states.loadingInline")}</span>
+    );
   }
 
   // Listede olmayan seçili adlar korunuyor ve gösteriliyor: durmuş bir
@@ -170,7 +121,7 @@ export function ContainerMultiSelect({
     <div className="w-full space-y-1.5 sm:w-72">
       <div className="max-h-52 overflow-y-auto rounded-md border border-line bg-canvas">
         {rows.length === 0 ? (
-          <p className="px-3 py-3 text-xs text-subtle">Container bulunamadı.</p>
+          <p className="px-3 py-3 text-xs text-subtle">{t("containerSelect.none")}</p>
         ) : (
           <ul className="divide-y divide-line">
             {rows.map((name) => {
@@ -194,7 +145,9 @@ export function ContainerMultiSelect({
                     </span>
                     <span className="truncate font-mono text-xs">{name}</span>
                     {!names.includes(name) && (
-                      <span className="ml-auto shrink-0 text-[10px] text-subtle">listede yok</span>
+                      <span className="ml-auto shrink-0 text-[10px] text-subtle">
+                        {t("containerSelect.notInList")}
+                      </span>
                     )}
                   </button>
                 </li>
@@ -206,8 +159,8 @@ export function ContainerMultiSelect({
 
       <p className="text-[11px] text-subtle">
         {selected.length === 0
-          ? (emptyMeans ?? "Hiçbiri seçili değil.")
-          : `${selected.length} seçili`}
+          ? (emptyMeans ?? t("containerSelect.noneSelected"))
+          : t("containerSelect.selected", { count: selected.length })}
         {selected.length > 0 && (
           <button
             type="button"
@@ -215,7 +168,7 @@ export function ContainerMultiSelect({
             onClick={() => onCommit("")}
             className="ml-2 underline transition-colors hover:text-ink disabled:opacity-50"
           >
-            temizle
+            {t("docker.composeImport.clear")}
           </button>
         )}
       </p>

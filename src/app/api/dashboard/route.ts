@@ -1,5 +1,6 @@
+import { serverT } from "@/lib/i18n/runtime";
 import { guardApi } from "@/lib/auth/api";
-import { layoutFor, resetLayout, saveLayout, validateLayout } from "@/lib/dashboard/store";
+import { layoutFor, resetLayout, saveLayout, validateLayout, type LayoutInput } from "@/lib/dashboard/store";
 
 /** M3.13 — kişisel gösterge paneli düzeni. */
 export const dynamic = "force-dynamic";
@@ -24,7 +25,7 @@ export async function POST(request: Request) {
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const user = guard.session.user;
@@ -35,7 +36,7 @@ export async function POST(request: Request) {
   }
 
   if (body.action === "save") {
-    const input = (body.layout as { key: string; visible: boolean }[]) ?? [];
+    const input = (body.layout as LayoutInput) ?? [];
     const problem = validateLayout(input);
     if (problem) return Response.json({ ok: false, error: problem }, { status: 400 });
 
@@ -43,5 +44,5 @@ export async function POST(request: Request) {
     return Response.json({ ok: true, layout: layoutFor(user.id, user.permissions) });
   }
 
-  return Response.json({ ok: false, error: "Bilinmeyen işlem." }, { status: 400 });
+  return Response.json({ ok: false, error: serverT("api.unknownAction") }, { status: 400 });
 }

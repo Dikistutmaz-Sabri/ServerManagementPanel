@@ -2,6 +2,9 @@ import "server-only";
 
 import { getDb } from "@/lib/db/client";
 import { callHelper, helperConfigured } from "@/lib/host/helper";
+import { serverT } from "@/lib/i18n/runtime";
+import type { PermissionHint } from "@/lib/permissions/hint";
+import { hintFor } from "@/lib/permissions/hint.server";
 
 /**
  * M3.8 — fail2ban durumu ve başarısız giriş özeti.
@@ -27,11 +30,16 @@ export type Fail2banState = {
   available: boolean;
   message: string;
   setupHint: string | null;
+  /** Birleşik yönerge (kararlar.md D6); `setupHint` eski istemciler için kalır. */
+  hint?: PermissionHint;
   jails: Jail[];
 };
 
-const SETUP_HINT =
-  "host'ta root olarak (helper eskiyse önce onu güncelle):\n" +
+const FAIL2BAN_ACTIONS = ["fail2ban.status", "fail2ban.jail", "fail2ban.unban"];
+
+const setupHint = () =>
+  serverT("fail2ban.setupHint") +
+  "\n" +
   "printf 'fail2ban.status\\nfail2ban.jail\\nfail2ban.unban\\n' >> /etc/panel-helper/allow.conf";
 
 /** `fail2ban-client status` → "Jail list:\tsshd, nginx-auth" */
@@ -75,17 +83,16 @@ export function parseJail(name: string, stdout: string): Jail {
 }
 
 function classify(error: string): { message: string; hint: string | null } {
-  if (error.includes("bilinmeyen eylem")) {
+  if (error.includes("bilinmeyen eylem")) { // i18n-ignore
     return {
-      message: "Host'taki helper fail2ban eylemlerini tanımıyor — helper eski sürümde.",
-      hint: SETUP_HINT,
+      message: serverT("fail2ban.helperOutdated"),
+      hint: setupHint(),
     };
   }
-  if (error.includes("izinli değil")) {
+  if (error.includes("izinli değil")) { // i18n-ignore — host-helper protokol metni
     return {
-      message:
-        "host-helper izin listesinde fail2ban eylemleri yok. Bu, ban OLMADIĞI anlamına GELMEZ.",
-      hint: SETUP_HINT,
+      message: serverT("fail2ban.notAllowed"),
+      hint: setupHint(),
     };
   }
   return { message: error, hint: null };
@@ -95,8 +102,9 @@ export async function fail2banState(): Promise<Fail2banState> {
   if (!helperConfigured()) {
     return {
       available: false,
-      message: "host-helper kurulmamış; fail2ban panelden okunamıyor.",
+      message: serverT("fail2ban.noHelper"),
       setupHint: null,
+      hint: hintFor("helperMissing", { feature: "fail2ban" }),
       jails: [],
     };
   }
@@ -108,6 +116,12 @@ export async function fail2banState(): Promise<Fail2banState> {
       available: false,
       message: classified.message,
       setupHint: classified.hint,
+      hint: classified.hint
+        ? hintFor(status.hint?.code === "helperOutdated" ? "helperOutdated" : "helperUnverified", {
+            feature: "fail2ban",
+            allowLines: FAIL2BAN_ACTIONS,
+          })
+        : status.hint,
       jails: [],
     };
   }
@@ -126,8 +140,8 @@ export async function fail2banState(): Promise<Fail2banState> {
     available: true,
     message:
       names.length === 0
-        ? "fail2ban çalışıyor ama tanımlı jail yok."
-        : `${names.length} jail · şu an ${banned} IP yasaklı.`,
+        ? serverT("fail2ban.noJails")
+        : serverT("fail2ban.summary", { jails: names.length, banned }),
     setupHint: null,
     jails,
   };
@@ -142,8 +156,8 @@ export async function unban(
   return {
     ok: response.ok && (response.exitCode ?? 1) === 0,
     message: response.ok
-      ? (response.stdout ?? "").trim() || "Ban kaldırıldı."
-      : (response.error ?? "Ban kaldırılamadı."),
+      ? (response.stdout ?? "").trim() || serverT("fail2ban.unbanned")
+      : (response.error ?? serverT("fail2ban.unbanFailed")),
   };
 }
 

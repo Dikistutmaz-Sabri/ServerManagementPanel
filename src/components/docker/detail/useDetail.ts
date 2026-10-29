@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import type { Dependency } from "@/lib/docker/graph";
 import type { Runbook } from "@/lib/docker/runbooks";
 import type { ContainerDetail } from "@/lib/providers/types";
+import { useT } from "@/lib/i18n/client";
 
 export type DetailPayload = {
   detail: ContainerDetail;
@@ -30,11 +31,14 @@ export function useContainerDetail(containerId: string | null) {
    * ediyordu. Kimliği veriyle beraber saklayınca sıfırlama gereksizleşiyor:
    * eski container'ın verisi eşleşmediği için zaten görünmüyor.
    */
+  const t = useT();
   const [result, setResult] = useState<{
     id: string;
     data: DetailPayload | null;
     error: string | null;
   } | null>(null);
+  // Ağ bağlama gibi bir değişiklikten sonra detayı yeniden çekmek için.
+  const [version, setVersion] = useState(0);
 
   useEffect(() => {
     if (!containerId) return;
@@ -50,20 +54,24 @@ export function useContainerDetail(containerId: string | null) {
         setResult(
           response.ok
             ? { id: containerId, data: payload as DetailPayload, error: null }
-            : { id: containerId, data: null, error: payload.error ?? "Detay alınamadı." },
+            : { id: containerId, data: null, error: payload.error ?? t("docker.detail.loadFailed") },
         );
       } catch {
         if (!controller.signal.aborted) {
-          setResult({ id: containerId, data: null, error: "Sunucuya ulaşılamadı." });
+          setResult({ id: containerId, data: null, error: t("common.errors.network") });
         }
       }
     })();
 
     return () => controller.abort();
-  }, [containerId]);
+  }, [containerId, t, version]);
 
   const taze = result !== null && result.id === containerId;
-  return { data: taze ? result.data : null, error: taze ? result.error : null };
+  return {
+    data: taze ? result.data : null,
+    error: taze ? result.error : null,
+    reload: () => setVersion((value) => value + 1),
+  };
 }
 
 /**

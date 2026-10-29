@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import { dockerOverview } from "@/lib/docker/view";
 import { getDockerProvider } from "@/lib/providers";
@@ -24,15 +25,16 @@ export const dynamic = "force-dynamic";
  * olduğu gibi kullanıcıya gösteriliyor.
  */
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const guard = await guardApi(request, "docker.action");
+  const guard = await guardHostApi(request, "docker.action", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const id = (await params).id;
 
   try {
     await getDockerProvider().removeContainer(id, false);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "bilinmeyen hata";
+    const message = error instanceof Error ? error.message : serverT("api.unknownError");
     audit({
       userId: guard.session.user.id,
       username: guard.session.user.username,

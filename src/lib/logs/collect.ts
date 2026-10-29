@@ -1,8 +1,11 @@
 import "server-only";
+import { serverT } from "@/lib/i18n/runtime";
 
 import { announce } from "@/lib/alerts/announce";
 import { callHelper, helperConfigured } from "@/lib/host/helper";
 import { getDockerProvider } from "@/lib/providers";
+import { currentHostIdOrNull } from "@/lib/hosts/context";
+import { getHost, hostHasDocker } from "@/lib/hosts/store";
 import { getBool, getNumber, getString } from "@/lib/settings";
 import {
   forgetSource,
@@ -54,7 +57,7 @@ export async function collectLogs(): Promise<CollectOutcome> {
   };
 
   if (!getBool("logs.enabled")) {
-    outcome.skipped.push("toplama kapalı");
+    outcome.skipped.push(serverT("logCollect.disabled"));
     return outcome;
   }
 
@@ -72,6 +75,11 @@ export async function collectLogs(): Promise<CollectOutcome> {
 }
 
 async function collectContainers(outcome: CollectOutcome): Promise<IncomingLine[]> {
+  // Docker'ı olmayan sunucu (native ajan çekirdeği): container logu yok, hata da değil.
+  const hostId = currentHostIdOrNull();
+  const host = hostId === null ? null : getHost(hostId);
+  if (host && !hostHasDocker(host)) return [];
+
   const provider = getDockerProvider();
   const perSource = getNumber("logs.max_lines_per_source");
   const wanted = selectedSources();
@@ -81,7 +89,7 @@ async function collectContainers(outcome: CollectOutcome): Promise<IncomingLine[
   try {
     containers = await provider.list(false);
   } catch (error) {
-    outcome.errors.push(`docker listesi alınamadı: ${message(error)}`);
+    outcome.errors.push(serverT("logCollect.dockerList", { error: message(error) }));
     return lines;
   }
 
@@ -107,7 +115,10 @@ async function collectContainers(outcome: CollectOutcome): Promise<IncomingLine[
       const stream = provider.logs(container.id, {
         // İmleç bir saniye ileriden veriliyor (Docker `since`'ı dahil kabul
         // eder); ilk turda ise geriye dönük olarak son N satır alınır.
-        tail: since === 0 ? perSource : 0,
+        // `tail` HER turda N: Docker (API 1.47'de doğrulandı) `tail=0`'ı
+        // "hiç satır" sayıyor — eskiden imleç varken 0 gönderiliyordu ve
+        // ilk turdan sonra hiçbir satır toplanmıyordu (2026-10-12'den beri).
+        tail: perSource,
         follow: false,
         signal: controller.signal,
         since: since === 0 ? undefined : since + 1,
@@ -172,7 +183,7 @@ async function collectJournald(outcome: CollectOutcome): Promise<IncomingLine[]>
   if (!getBool("logs.journald_enabled")) return [];
 
   if (!helperConfigured()) {
-    outcome.skipped.push("journald: host-helper yapılandırılmamış");
+    outcome.skipped.push(serverT("logCollect.noHelper"));
     return [];
   }
 
@@ -295,10 +306,12 @@ async function matchPatterns(lines: IncomingLine[]): Promise<number> {
       alertKey: `log.pattern.${pattern.id}`,
       source: "system",
       severity: pattern.severity,
-      title: `Log kuralı eşleşti: ${pattern.name}`,
-      detail:
-        `${hits.length} satır (${sources.join(", ")})\n` +
-        `İlk eşleşme: ${first.message.slice(0, 300)}`,
+      title: serverT("logCollect.matchTitle", { name: pattern.name }),
+      detail: serverT("logCollect.matchDetail", {
+        count: hits.length,
+        sources: sources.join(", "),
+        first: first.message.slice(0, 300),
+      }),
     });
   }
 

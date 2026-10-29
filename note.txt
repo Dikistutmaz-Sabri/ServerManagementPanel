@@ -1,0 +1,29 @@
+#sürüm arttırmak için
+bash scripts/set-version.sh patch            # 1.11.x → 1.11.x
+bash scripts/set-version.sh minor            # 1.1x.4 → 1.1x.0
+bash scripts/set-version.sh 1.12.0           # belirli bir sürüm
+bash scripts/set-version.sh minor --commit   # ayrıca "chore: release X" commit'i ve vX etiketi
+
+
+#sunucuya yüklemek için
+bash deploy.sh
+
+
+
+#github versiyon yükleme
+git push
+git push origin v1.13.0
+gh release create v1.13.0 --title "v1.13.0" --generate-notes
+
+
+
+
+#ajan güncelleme
+python agent-deploy.py 192.168.61.107 --version 1.12.6
+
+git add -A
+git commit -m "Ajan kendini güncelleme + agent-deploy.py"
+git push
+git tag v1.12.7
+git push origin v1.12.7
+gh release create v1.12.7 --title "v1.12.7" --generate-notes

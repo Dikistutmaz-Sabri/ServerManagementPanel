@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import { runCleanup, scanCleanup } from "@/lib/files/cleanup";
 
@@ -6,21 +7,23 @@ export const dynamic = "force-dynamic";
 
 /** Disk temizlik asistanı (M3.5). Tarama okuma, temizlik yazma yetkisi ister. */
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "files.read");
+  const guard = await guardHostApi(request, "files.read", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   return Response.json(await scanCleanup());
 }
 
 export async function POST(request: Request) {
-  const guard = await guardApi(request, "files.write");
+  const guard = await guardHostApi(request, "files.write", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   let body: { id?: unknown };
   try {
     body = (await request.json()) as { id?: unknown };
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const id = String(body.id ?? "");

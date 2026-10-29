@@ -1,6 +1,8 @@
 import "server-only";
+import { serverT } from "@/lib/i18n/runtime";
 
 import { getDb } from "@/lib/db/client";
+import { currentHostId, LOCAL_HOST_ID } from "@/lib/hosts/context";
 import { isInMaintenance } from "@/lib/monitors/maintenance";
 import { dispatch, hasUsableChannel } from "@/lib/notify";
 import { runbookExcerpt } from "@/lib/docker/runbooks";
@@ -171,7 +173,13 @@ export async function runAlertCycle(
   now: number = Math.floor(Date.now() / 1000),
 ): Promise<CycleSummary> {
   const at = new Date(now * 1000);
-  const conditions = await evaluateConditionsAsync();
+  // Uzak sunucunun anahtarları `h<id>:` önekli: iki sunucudaki aynı koşul
+  // (`cpu`, `monitor:3`) durum defterinde ve olay listesinde karışmasın.
+  // Yerel sunucu öneksiz — mevcut kayıtlar ve onaylar geçerli kalır.
+  const hostId = currentHostId();
+  const conditions = (await evaluateConditionsAsync()).map((condition) =>
+    hostId === LOCAL_HOST_ID ? condition : { ...condition, key: `h${hostId}:${condition.key}` },
+  );
   const flapThreshold = Math.max(1, getNumber("alerts.flap_threshold"));
   const escalateAfter = getNumber("alerts.escalate_after") * 60;
 
@@ -274,7 +282,9 @@ async function notifyFor(
   escalation: boolean,
 ): Promise<{ notified: boolean; event: boolean; reason: string | null }> {
   const reason = suppressionReason(condition, state, now, at);
-  const title = escalation ? `${condition.title} (sürüyor)` : condition.title;
+  const title = escalation
+    ? serverT("alertsLib.ongoing", { title: condition.title })
+    : condition.title;
 
   // Runbook notu YALNIZCA bildirime eklenir, olay kaydına değil: panelde
   // zaten container detayında duruyor ve olay listesini şişirmesi gereksiz.
@@ -298,7 +308,9 @@ async function notifyFor(
 
     const failures = Object.entries(result.failed);
     if (failures.length > 0) {
-      failureNote = `\nGönderilemedi: ${failures.map(([k, v]) => `${k} (${v})`).join(", ")}`;
+      failureNote = serverT("alertsLib.sendFailed", {
+        list: failures.map(([k, v]) => `${k} (${v})`).join(", "),
+      });
     }
 
     if (result.sent.length > 0) {

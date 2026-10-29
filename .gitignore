@@ -23,6 +23,7 @@
 # misc
 .DS_Store
 *.pem
+deploy.sh
 
 # debug
 npm-debug.log*
@@ -46,3 +47,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+src/locales/translate.py
+
+
+note.txt
+
+# Native ajan derleme çıktısı (scripts/build-agent.sh)
+/agent/dist/

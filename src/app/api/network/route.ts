@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import { ouiStatus, refreshOui } from "@/lib/network/oui";
 import { deleteDevice, detectSubnet, listDevices, runScan, setDeviceKnown } from "@/lib/network/scan";
@@ -16,21 +17,23 @@ export async function networkPayload() {
 }
 
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "network.manage");
+  const guard = await guardHostApi(request, "network.manage", { localOnly: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   return Response.json(await networkPayload());
 }
 
 export async function POST(request: Request) {
-  const guard = await guardApi(request, "network.manage");
+  const guard = await guardHostApi(request, "network.manage", { localOnly: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const action = String(body.action ?? "");
@@ -45,7 +48,7 @@ export async function POST(request: Request) {
       userId: guard.session.user.id,
       username: guard.session.user.username,
       action: "network.scan",
-      detail: `${result.subnet || "alt ağ yok"} · ${result.alive} cihaz · ${result.newDevices.length} yeni`,
+      detail: serverT("api.network.scanSummary", { subnet: result.subnet || serverT("api.network.noSubnet"), alive: result.alive, fresh: result.newDevices.length }),
       result: "ok",
     });
 
@@ -63,12 +66,13 @@ export async function POST(request: Request) {
     return Response.json({ ok: true, ...(await networkPayload()) });
   }
 
-  return Response.json({ error: "bilinmeyen işlem" }, { status: 400 });
+  return Response.json({ error: serverT("api.unknownAction") }, { status: 400 });
 }
 
 export async function DELETE(request: Request) {
-  const guard = await guardApi(request, "network.manage");
+  const guard = await guardHostApi(request, "network.manage", { localOnly: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const mac = new URL(request.url).searchParams.get("mac") ?? "";
   deleteDevice(mac);

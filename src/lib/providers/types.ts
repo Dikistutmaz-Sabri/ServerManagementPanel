@@ -149,10 +149,9 @@ export type ContainerSummary = {
   /**
    * Bağlı olduğu Docker ağlarının adları.
    *
-   * Yayınlama ekranı (M2.8) bunu kullanıyor: Caddy, hedef container'la ortak
-   * bir ağda değilse container ADINI çözemez ve `reverse_proxy` 502 verir.
-   * Bu, kullanıcının yalnızca Caddy loglarında görebileceği türden bir hata —
-   * panel artık kaydı kaydetmeden önce söylüyor.
+   * Ağ haritası ve "aynı ağda mı" kontrolleri bunu kullanıyor: bir ters vekil
+   * hedef container'la ortak bir ağda değilse container ADINI çözemez ve 502
+   * verir.
    *
    * Etiketlerle aynı gerekçe: liste API'si zaten döndürüyor, container başına
    * ayrı `inspect` çağırmaya gerek yok.
@@ -376,7 +375,7 @@ export interface DockerProvider {
    * ve çıkış kodu tek parça döner. Caddy'yi yeniden yüklemek gibi işler için
    * terminal makinesini kurmak gereksiz ağırlık olurdu.
    */
-  runOnce(nameOrId: string, command: string[]): Promise<ExecResult>;
+  runOnce(nameOrId: string, command: string[], options?: RunOnceOptions): Promise<ExecResult>;
 
   // --- M3.4 ---
   /**
@@ -387,6 +386,16 @@ export interface DockerProvider {
    * kullanıyor ve host-helper izin listesine yeni bir satır gerekmiyor.
    */
   runThrowaway(spec: ThrowawaySpec): Promise<ExecResult>;
+
+  /**
+   * `runThrowaway`'in akışlı hâli: çıktı satırları geldikçe verilir, en sonda
+   * tek bir `exit` olayı gelir. Yedekleme ekranındaki canlı ilerleme için —
+   * restic `--json` durum satırlarını saniyede bir yazıyor.
+   *
+   * `signal` iptal edilince container durdurulur; yine de `exit` gelir ve
+   * container her durumda silinir.
+   */
+  runThrowawayStream(spec: ThrowawaySpec, signal: AbortSignal): AsyncGenerator<ThrowawayEvent>;
 
   // --- M3.23 (container içi dosya tarayıcı) ---
   /**
@@ -484,6 +493,11 @@ export type ImageLayer = {
 export type ThrowawaySpec = {
   image: string;
   cmd: string[];
+  /**
+   * İmajın ENTRYPOINT'i yerine. restic imajının giriş noktası `restic`;
+   * düşük öncelik (`nice`) ya da kabuk adımları (döküm, `df`) için gerekli.
+   */
+  entrypoint?: string[];
   /** "kaynak:hedef:mod" — Docker bind sözdizimi. */
   binds: string[];
   env: Record<string, string>;
@@ -526,6 +540,22 @@ export type ThrowawaySpec = {
    * süreçlerini açmıyor (bkz. T13).
    */
   securityOpt?: string[];
+};
+
+export type ThrowawayEvent =
+  | { type: "line"; stream: "stdout" | "stderr"; text: string }
+  | { type: "exit"; exitCode: number; cancelled: boolean; timedOut: boolean };
+
+export type RunOnceOptions = {
+  /**
+   * "AD=değer" listesi. Parola gibi gizli değerler komut satırına değil buraya
+   * konur: argv container içindeki herkese `ps` ile görünür, ortam değil.
+   */
+  env?: string[];
+  /** Komutu çalıştıracak kullanıcı ("postgres", "0:0"); verilmezse container'ınki. */
+  user?: string;
+  /** Çıktı bekleme süresi; varsayılan 30 sn. */
+  timeoutMs?: number;
 };
 
 export type ExecResult = {

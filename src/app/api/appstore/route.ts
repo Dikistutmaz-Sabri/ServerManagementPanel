@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import {
   installComposeStack,
   listStacks,
@@ -11,7 +12,7 @@ import { composePreflight } from "@/lib/appstore/preflight";
 import { applyFix, checkCompose } from "@/lib/compose/checks";
 import { parseCompose, readAllServices, stringifyCompose } from "@/lib/compose/service";
 import { getDockerProvider } from "@/lib/providers";
-import { panelPorts } from "@/lib/security/firewall";
+import { panelPorts } from "@/lib/security/ports";
 import { cachedPortScan } from "@/lib/security/ports";
 
 export const dynamic = "force-dynamic";
@@ -19,8 +20,9 @@ export const dynamic = "force-dynamic";
 const ACTIONS = new Set<StackAction>(["up", "down", "restart", "pull"]);
 
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "apps.install");
+  const guard = await guardHostApi(request, "apps.install", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const user = guard.session.user;
 
@@ -33,14 +35,15 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const guard = await guardApi(request, "apps.install");
+  const guard = await guardHostApi(request, "apps.install", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const actor = { username: guard.session.user.username, userId: guard.session.user.id };
@@ -60,7 +63,7 @@ export async function POST(request: Request) {
     if (!doc) {
       return Response.json({
         ok: false,
-        error: `YAML okunamadı: ${error}`,
+        error: serverT("api.compose.yamlError", { error: String(error) }),
         findings: [],
         services: [],
       });
@@ -108,7 +111,7 @@ export async function POST(request: Request) {
         panelPorts: panelPorts(),
         networks,
         containerNames,
-      }),
+      }, serverT),
       services: readAllServices(doc),
       compose: stringifyCompose(doc),
     });
@@ -122,7 +125,7 @@ export async function POST(request: Request) {
     return Response.json(
       outcome.ok
         ? { ...state(), ok: true, message: outcome.message, output: outcome.output }
-        : { ...state(), ok: false, error: outcome.message },
+        : { ...state(), ok: false, error: outcome.message, hint: outcome.hint },
       { status: outcome.ok ? 200 : 400 },
     );
   }
@@ -130,7 +133,7 @@ export async function POST(request: Request) {
   if (action === "remove") {
     const outcome = await removeStack(String(body.name ?? ""), actor);
     return Response.json(
-      { ...state(), ok: outcome.ok, message: outcome.message },
+      { ...state(), ok: outcome.ok, message: outcome.message, hint: outcome.hint },
       { status: outcome.ok ? 200 : 400 },
     );
   }
@@ -140,10 +143,10 @@ export async function POST(request: Request) {
     return Response.json(
       outcome.ok
         ? { ...state(), ok: true, message: outcome.message }
-        : { ...state(), ok: false, error: outcome.message },
+        : { ...state(), ok: false, error: outcome.message, hint: outcome.hint },
       { status: outcome.ok ? 200 : 400 },
     );
   }
 
-  return Response.json({ error: "Bilinmeyen işlem." }, { status: 400 });
+  return Response.json({ error: serverT("api.unknownAction") }, { status: 400 });
 }

@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import {
   callHelper,
@@ -8,6 +9,7 @@ import {
   type HelperAction,
 } from "@/lib/host/helper";
 import type { PermissionKey } from "@/lib/auth/types";
+import { hintFor } from "@/lib/permissions/hint.server";
 
 export const dynamic = "force-dynamic";
 
@@ -40,21 +42,23 @@ export async function POST(request: Request) {
   try {
     body = (await request.json()) as typeof body;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const action = String(body.action ?? "") as HelperAction;
   const permission = PERMISSION[action];
-  if (!permission) return Response.json({ error: "bilinmeyen eylem" }, { status: 400 });
+  if (!permission) return Response.json({ error: serverT("api.invalidAction") }, { status: 400 });
 
-  const guard = await guardApi(request, permission);
+  const guard = await guardHostApi(request, permission, { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   if (!helperConfigured()) {
     return Response.json(
       {
         error:
-          "host-helper kurulu değil. Sunucuda `sudo host-helper/install.sh` çalıştırıp HELPER_SECRET'i .env'e ekle.",
+          serverT("api.helperMissing"),
+        hint: hintFor("helperMissing"),
       },
       { status: 503 },
     );
@@ -82,7 +86,7 @@ export async function POST(request: Request) {
 
   if (!response.ok) {
     return Response.json(
-      { error: response.error ?? response.stderr ?? "host-helper reddetti" },
+      { error: response.error ?? response.stderr ?? "host-helper reddetti", hint: response.hint },
       { status: 502 },
     );
   }

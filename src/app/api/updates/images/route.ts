@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import { cachedImageUpdates, refreshImageUpdates } from "@/lib/updates";
 
@@ -6,8 +7,9 @@ export const dynamic = "force-dynamic";
 
 /** Son kontrol sonucu (M1.10). */
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "docker.view");
+  const guard = await guardHostApi(request, "docker.view", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const cached = cachedImageUpdates();
   return Response.json({
@@ -23,8 +25,9 @@ export async function GET(request: Request) {
  * için yavaş olabilir; istemci bunu bekleyerek gösteriyor.
  */
 export async function POST(request: Request) {
-  const guard = await guardApi(request, "docker.action");
+  const guard = await guardHostApi(request, "docker.action", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   try {
     const updates = await refreshImageUpdates();
@@ -34,14 +37,14 @@ export async function POST(request: Request) {
       userId: guard.session.user.id,
       username: guard.session.user.username,
       action: "updates.image_check",
-      detail: `${updates.length} container · ${outdated} güncelleme`,
+      detail: serverT("api.updates.summary", { containers: updates.length, outdated }),
       result: "ok",
     });
 
     return Response.json({ updates, checkedAt: Math.floor(Date.now() / 1000) });
   } catch (error) {
     return Response.json(
-      { error: error instanceof Error ? error.message : "kontrol başarısız" },
+      { error: error instanceof Error ? error.message : serverT("api.updates.checkFailed") },
       { status: 502 },
     );
   }

@@ -133,6 +133,23 @@
   }
 }
 
+/*
+  Kaydırılabildiği görünmesi gereken yatay çubuklar için ince çubuk: gizli
+  çubukta sağda kalan sekmelerin varlığı fark edilmiyordu.
+*/
+@utility thin-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+  &::-webkit-scrollbar {
+    height: 6px;
+    width: 6px;
+  }
+  &::-webkit-scrollbar-thumb {
+    background: var(--line);
+    border-radius: 3px;
+  }
+}
+
 @media (pointer: coarse) {
   /*
     iOS Safari, 16px'ten küçük yazılı bir alana odaklanınca sayfayı
@@ -262,56 +279,4 @@
     text-overflow: clip;
     white-space: normal;
   }
-}
-
-/* --------------------------------------------------------------------------
-   Duyuru metni (M3.45)
-
-   `welcome.notice` artık zengin metin: kalın, italik, liste ve bağlantı
-   içerebiliyor. Tailwind preflight'ı `ul`/`ol` işaretlerini ve `strong`
-   kalınlığını sıfırladığı için kaydedilen biçimlendirme HİÇ görünmüyordu —
-   düzenleyicide görünen ile sayfada görünen ayrışıyordu. Bu blok ikisini
-   aynı yere getiriyor.
-
-   Aynı sınıf hem düzenleyici kutusunda hem karşılama sayfasındaki şeritte
-   kullanılıyor; tek kaynak olması "editörde başka görünüyordu" şikâyetinin
-   tekrarını engelliyor.
-   -------------------------------------------------------------------------- */
-.prose-notice > * + * {
-  margin-top: 0.5rem;
-}
-.prose-notice strong,
-.prose-notice b {
-  font-weight: 600;
-}
-.prose-notice em,
-.prose-notice i {
-  font-style: italic;
-}
-.prose-notice u {
-  text-decoration: underline;
-}
-.prose-notice ul {
-  list-style: disc;
-  padding-left: 1.25rem;
-}
-.prose-notice ol {
-  list-style: decimal;
-  padding-left: 1.25rem;
-}
-.prose-notice li + li {
-  margin-top: 0.125rem;
-}
-.prose-notice a {
-  color: var(--brand);
-  text-decoration: underline;
-}
-.prose-notice code {
-  font-family: var(--font-mono, ui-monospace), monospace;
-  font-size: 0.9em;
-}
-.prose-notice blockquote {
-  border-left: 2px solid var(--line);
-  padding-left: 0.625rem;
-  color: var(--subtle);
 }

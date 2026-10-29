@@ -1,7 +1,9 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import { callHelper, helperConfigured, type HelperAction } from "@/lib/host/helper";
 import { getDockerProvider } from "@/lib/providers";
+import { hintFor } from "@/lib/permissions/hint.server";
 
 export const dynamic = "force-dynamic";
 
@@ -81,8 +83,9 @@ async function discoverStacks(): Promise<Stack[]> {
 }
 
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "docker.view");
+  const guard = await guardHostApi(request, "docker.view", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   try {
     return Response.json({
@@ -91,38 +94,40 @@ export async function GET(request: Request) {
     });
   } catch (error) {
     return Response.json(
-      { error: error instanceof Error ? error.message : "yığınlar okunamadı" },
+      { error: error instanceof Error ? error.message : serverT("api.host.stacksUnreadable") },
       { status: 502 },
     );
   }
 }
 
 export async function POST(request: Request) {
-  const guard = await guardApi(request, "host.service");
+  const guard = await guardHostApi(request, "host.service", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   let body: { action?: unknown; dir?: unknown };
   try {
     body = (await request.json()) as typeof body;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const action = String(body.action ?? "") as HelperAction;
   const dir = String(body.dir ?? "");
 
   if (!ALLOWED.includes(action)) {
-    return Response.json({ error: "bilinmeyen eylem" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidAction") }, { status: 400 });
   }
   if (!dir.startsWith("/")) {
-    return Response.json({ error: "geçersiz yığın dizini" }, { status: 400 });
+    return Response.json({ error: serverT("api.host.invalidStackDir") }, { status: 400 });
   }
 
   if (!helperConfigured()) {
     return Response.json(
       {
         error:
-          "host-helper kurulu değil. `docker compose` bir CLI eklentisi olduğu için panel container'ından çağrılamaz; sunucuda `sudo host-helper/install.sh` çalıştırılmalı.",
+          serverT("api.host.helperMissingCompose"),
+        hint: hintFor("helperMissing"),
       },
       { status: 503 },
     );
@@ -148,7 +153,7 @@ export async function POST(request: Request) {
 
   if (!response.ok) {
     return Response.json(
-      { error: response.error ?? response.stderr ?? "komut başarısız" },
+      { error: response.error ?? response.stderr ?? serverT("api.host.commandFailed"), hint: response.hint },
       { status: 502 },
     );
   }

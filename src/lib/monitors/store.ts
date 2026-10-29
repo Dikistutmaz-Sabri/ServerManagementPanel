@@ -1,6 +1,8 @@
 import "server-only";
 
 import { getDb } from "@/lib/db/client";
+import { currentHostId } from "@/lib/hosts/context";
+import { serverT } from "@/lib/i18n/runtime";
 import { getNumber } from "@/lib/settings";
 import { isInMaintenance } from "./maintenance";
 import { MONITOR_TYPES } from "./types";
@@ -17,6 +19,7 @@ import type {
 
 type Row = {
   id: number;
+  host_id: number;
   name: string;
   type: string;
   target: string;
@@ -41,6 +44,7 @@ type Row = {
 function toMonitor(row: Row): Monitor {
   return {
     id: row.id,
+    hostId: row.host_id,
     name: row.name,
     type: row.type as MonitorType,
     target: row.target,
@@ -63,12 +67,15 @@ function toMonitor(row: Row): Monitor {
   };
 }
 
-export function listMonitors(): Monitor[] {
-  return (
-    getDb()
-      .prepare("SELECT * FROM monitors ORDER BY sort_order, name")
-      .all() as Row[]
-  ).map(toMonitor);
+/** Tüm monitörler; `hostId` verilirse yalnızca o sunucununkiler. */
+export function listMonitors(options: { hostId?: number } = {}): Monitor[] {
+  const rows =
+    options.hostId === undefined
+      ? getDb().prepare("SELECT * FROM monitors ORDER BY sort_order, name").all()
+      : getDb()
+          .prepare("SELECT * FROM monitors WHERE host_id = ? ORDER BY sort_order, name")
+          .all(options.hostId);
+  return (rows as Row[]).map(toMonitor);
 }
 
 export function getMonitor(id: number): Monitor | null {
@@ -104,32 +111,32 @@ export type MonitorInput = {
 };
 
 export function validateMonitor(input: MonitorInput): string | null {
-  if (!input.name.trim()) return "Ad boş olamaz.";
-  if (!input.target.trim()) return "Hedef boş olamaz.";
+  if (!input.name.trim()) return serverT("monitorStore.nameEmpty");
+  if (!input.target.trim()) return serverT("monitorStore.targetEmpty");
 
   if (input.type === "http") {
     try {
       const url = new URL(input.target);
       if (url.protocol !== "http:" && url.protocol !== "https:") {
-        return "Adres http:// veya https:// ile başlamalı.";
+        return serverT("monitorStore.httpScheme");
       }
     } catch {
-      return "Geçerli bir adres değil (ör. https://192.168.61.114:8123).";
+      return serverT("monitorStore.invalidUrl");
     }
   }
 
   if (input.type === "tcp" && !/^.+:\d+$/.test(input.target.trim())) {
-    return "Hedef 'sunucu:port' biçiminde olmalı (ör. 192.168.61.114:1883).";
+    return serverT("monitorStore.tcpFormat");
   }
 
   for (const [label, value, min, max] of [
-    ["Aralık", input.intervalSeconds, 10, 3600],
-    ["Zaman aşımı", input.timeoutSeconds, 1, 120],
-    ["Yeniden deneme", input.retries, 0, 10],
-    ["Çevrimdışı eşiği", input.downThreshold, 1, 20],
+    [serverT("monitorStore.interval"), input.intervalSeconds, 10, 3600],
+    [serverT("monitorForm.timeout"), input.timeoutSeconds, 1, 120],
+    [serverT("monitorForm.retries"), input.retries, 0, 10],
+    [serverT("monitorForm.downThreshold"), input.downThreshold, 1, 20],
   ] as const) {
     if (value !== null && (!Number.isInteger(value) || value < min || value > max)) {
-      return `${label} ${min}–${max} arasında olmalı.`;
+      return serverT("monitorStore.range", { label, min, max });
     }
   }
 
@@ -140,11 +147,13 @@ export function createMonitor(input: MonitorInput): number {
   const result = getDb()
     .prepare(
       `INSERT INTO monitors
-         (name, type, target, expected, enabled, ignore_tls,
+         (host_id, name, type, target, expected, enabled, ignore_tls,
           interval_seconds, timeout_seconds, retries, down_threshold, next_check_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())`,
     )
     .run(
+      // Seçili sunucunun monitörü olur (bkz. monitorViews).
+      currentHostId(),
       input.name.trim(),
       input.type,
       input.target.trim(),
@@ -279,8 +288,8 @@ export function recordCheck(
     if (result.ok) {
       db.prepare(
         `INSERT OR REPLACE INTO metrics_raw (host_id, metric, label, ts, value)
-         VALUES (1, 'monitor.latency', ?, ?, ?)`,
-      ).run(String(monitor.id), now, result.latencyMs);
+         VALUES (?, 'monitor.latency', ?, ?, ?)`,
+      ).run(monitor.hostId, String(monitor.id), now, result.latencyMs);
     }
 
     db.exec("COMMIT");
@@ -416,11 +425,15 @@ export function uptimeDays(monitorId: number, dayCount: number): UptimeDay[] {
   return days;
 }
 
-export function monitorViews(dayCount = 60): MonitorView[] {
+/**
+ * `hostId` verilirse yalnızca o sunucunun monitörleri (Servis Durumu ekranı
+ * seçili sunucuyu gösterir); verilmezse hepsi (v1 API, Prometheus, ana sayfa).
+ */
+export function monitorViews(dayCount = 60, options: { hostId?: number } = {}): MonitorView[] {
   const now = Math.floor(Date.now() / 1000);
   const at = new Date(now * 1000);
 
-  return listMonitors().map((monitor) => ({
+  return listMonitors(options).map((monitor) => ({
     ...monitor,
     effective: effectiveSettings(monitor),
     uptime24h: uptimeSummary(monitor.id, now - 86400, now).pct,
@@ -453,20 +466,17 @@ export function pruneUptime(now: number = Math.floor(Date.now() / 1000)): number
 /**
  * Gövdeden monitör girdisi üretir; biçim hatasında mesaj döner (M1.2).
  *
- * Route dosyasından BURAYA taşındı (T12/Faz D): artık iki farklı yüzey
- * kullanıyor — panelin kendi `/api/monitors` ucu ve dışa açık
- * `/api/v1/monitors`. İkisinin aynı doğrulamadan geçmesi şart; ayrı
- * kopyalar tutulsaydı biri sıkılaşırken diğeri gevşek kalırdı ve dış yüzey
- * panelin kabul etmediği bir kaydı yazabilirdi.
+ * Route dosyasından BURAYA taşındı (T12/Faz D): doğrulama tek yerde, route
+ * yalnızca çağırıyor.
  */
 export function parseMonitorInput(
   body: Record<string, unknown>,
 ): { ok: true; input: MonitorInput } | { ok: false; error: string } {
   if (typeof body.name !== "string" || typeof body.target !== "string") {
-    return { ok: false, error: "ad ve hedef gerekli" };
+    return { ok: false, error: serverT("monitorStore.nameTargetRequired") };
   }
   if (!MONITOR_TYPES.some((t) => t.value === body.type)) {
-    return { ok: false, error: "geçersiz monitör tipi" };
+    return { ok: false, error: serverT("monitorStore.invalidType") };
   }
 
   const input: MonitorInput = {

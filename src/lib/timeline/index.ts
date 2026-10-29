@@ -1,8 +1,12 @@
 import "server-only";
+import { formatPct } from "@/lib/i18n/format";
+import { currentDictionary, serverT } from "@/lib/i18n/runtime";
 
 import { getDb } from "@/lib/db/client";
+import { fold } from "@/lib/text";
 import { getNumber } from "@/lib/settings";
 import type { Severity } from "@/lib/alerts/types";
+import { currentHostId } from "@/lib/hosts/context";
 
 /**
  * M3.2 — değişiklik zaman çizelgesi.
@@ -81,50 +85,50 @@ const SPIKE_RULES: SpikeRule[] = [
     metric: "cpu.pct",
     setting: "alerts.timeline_jump_pct",
     label: () => "CPU",
-    format: (value) => `%${value.toFixed(0)}`,
+    format: (value) => formatPct(value, currentDictionary(), 0),
   },
   {
     metric: "mem.used_pct",
     setting: "alerts.timeline_jump_pct",
-    label: () => "Bellek",
-    format: (value) => `%${value.toFixed(0)}`,
+    label: () => serverT("timelineLib.memory"),
+    format: (value) => formatPct(value, currentDictionary(), 0),
   },
   {
     metric: "disk.used_pct",
     setting: "alerts.timeline_jump_pct",
     label: (label) => `Disk ${label}`,
-    format: (value) => `%${value.toFixed(1)}`,
+    format: (value) => formatPct(value, currentDictionary(), 1),
   },
   {
     metric: "swap.used_pct",
     setting: "alerts.timeline_jump_pct",
-    label: () => "Takas alanı",
-    format: (value) => `%${value.toFixed(0)}`,
+    label: () => serverT("timelineLib.swap"),
+    format: (value) => formatPct(value, currentDictionary(), 0),
   },
   {
     metric: "docker.cpu_pct",
     setting: "alerts.timeline_jump_pct",
     label: (label) => `${label} CPU`,
-    format: (value) => `%${value.toFixed(0)}`,
+    format: (value) => formatPct(value, currentDictionary(), 0),
   },
   {
     metric: "docker.mem_pct",
     setting: "alerts.timeline_jump_pct",
-    label: (label) => `${label} bellek`,
-    format: (value) => `%${value.toFixed(0)}`,
+    label: (label) => serverT("timelineLib.containerMemory", { name: label }),
+    format: (value) => formatPct(value, currentDictionary(), 0),
   },
   {
     metric: "net.rx_bps",
     setting: "alerts.timeline_net_jump_mbps",
-    label: (label) => `${label} indirme`,
-    format: (value) => `${(value / 1_000_000).toFixed(1)} Mbit/sn`,
+    label: (label) => serverT("timelineLib.download", { name: label }),
+    format: (value) => serverT("timelineLib.mbps", { value: (value / 1_000_000).toFixed(1) }),
     scale: 1_000_000,
   },
   {
     metric: "net.tx_bps",
     setting: "alerts.timeline_net_jump_mbps",
-    label: (label) => `${label} yükleme`,
-    format: (value) => `${(value / 1_000_000).toFixed(1)} Mbit/sn`,
+    label: (label) => serverT("timelineLib.upload", { name: label }),
+    format: (value) => serverT("timelineLib.mbps", { value: (value / 1_000_000).toFixed(1) }),
     scale: 1_000_000,
   },
 ];
@@ -160,14 +164,14 @@ function findSpikes(since: number, until: number): TimelineEntry[] {
            SELECT metric, label, ts, avg_value,
                   LAG(avg_value) OVER (PARTITION BY metric, label ORDER BY ts) AS previous
            FROM metrics_1m
-           WHERE metric = ? AND ts >= ? AND ts <= ?
+           WHERE host_id = ? AND metric = ? AND ts >= ? AND ts <= ?
          )
          WHERE previous IS NOT NULL AND avg_value - previous >= ?
          ORDER BY ts`,
       )
       // Bir önceki kovayı da görebilmek için pencere bir dakika geriden başlıyor;
       // aksi halde aralığın ilk kovası hiçbir zaman sıçrama sayılmazdı.
-      .all(rule.metric, since - 60, until, threshold) as unknown as SpikeRow[];
+      .all(currentHostId(), rule.metric, since - 60, until, threshold) as unknown as SpikeRow[];
 
     for (const row of rows) {
       const jump = Number(row.avg_value) - Number(row.previous);
@@ -176,7 +180,7 @@ function findSpikes(since: number, until: number): TimelineEntry[] {
         ts: Number(row.ts),
         kind: "spike",
         severity: "info",
-        title: `${rule.label(String(row.label))} sıçradı`,
+        title: serverT("timelineLib.spiked", { label: rule.label(String(row.label)) }),
         detail:
           `${rule.format(Number(row.previous))} → ${rule.format(Number(row.avg_value))} ` +
           `(+${rule.format(jump)})`,
@@ -208,9 +212,9 @@ export function timeline(filter: TimelineFilter = {}): TimelineResult {
     const rows = db
       .prepare(
         `SELECT id, ts, severity, title, detail, source, suppressed_reason
-         FROM events WHERE ts >= ? AND ts <= ? ORDER BY ts`,
+         FROM events WHERE host_id = ? AND ts >= ? AND ts <= ? ORDER BY ts`,
       )
-      .all(since, until) as Record<string, string | number | null>[];
+      .all(currentHostId(), since, until) as Record<string, string | number | null>[];
 
     for (const row of rows) {
       entries.push({
@@ -253,11 +257,11 @@ export function timeline(filter: TimelineFilter = {}): TimelineResult {
 
   if (kinds.has("spike")) entries.push(...findSpikes(since, until));
 
-  const needle = filter.q?.trim().toLocaleLowerCase("tr");
+  const needle = filter.q?.trim() ? fold(filter.q.trim()) : "";
   const filtered = needle
     ? entries.filter((entry) =>
         [entry.title, entry.detail, entry.actor, entry.source].some((text) =>
-          text.toLocaleLowerCase("tr").includes(needle),
+          fold(text).includes(needle),
         ),
       )
     : entries;

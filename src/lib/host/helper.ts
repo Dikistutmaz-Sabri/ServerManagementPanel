@@ -2,6 +2,11 @@ import "server-only";
 
 import net from "node:net";
 import { createHmac, randomBytes } from "node:crypto";
+import { serverT } from "@/lib/i18n/runtime";
+import { currentHostId } from "@/lib/hosts/context";
+import { getHost, isLocalHost } from "@/lib/hosts/store";
+import { helperErrorAction, helperErrorCode, type PermissionHint, type PermissionHintCode } from "@/lib/permissions/hint";
+import { hintFor } from "@/lib/permissions/hint.server";
 
 /**
  * host-helper istemcisi (T4 / M1.13).
@@ -46,16 +51,6 @@ export type HelperAction =
   | "compose.restart"
   | "compose.down"
   | "journal.read"
-  | "ufw.status"
-  | "ufw.status_verbose"
-  | "ufw.allow"
-  | "ufw.deny"
-  | "ufw.delete"
-  | "ufw.enable"
-  | "ufw.disable"
-  | "ufw.default"
-  | "ufw.logging"
-  | "ufw.app_list"
   | "fail2ban.status"
   | "fail2ban.jail"
   | "fail2ban.unban"
@@ -71,10 +66,64 @@ export type HelperResponse = {
   stderr?: string;
   durationMs?: number;
   error?: string;
+  /**
+   * Hatanın yönerge kodu (soket/secret hataları). Ajan da doldurur; merkez
+   * `hint`'i bu koddan SEÇİLİ sunucu için yeniden kurar (bkz. callHelper).
+   */
+  hintCode?: PermissionHintCode;
+  /** Birleşik yönerge (kararlar.md D6) — yalnız merkez doldurur. */
+  hint?: PermissionHint;
 };
 
 export function helperConfigured(): boolean {
+  const hostId = currentHostId();
+  if (!isLocalHost(hostId)) {
+    // Ajan hello'da kendi HELPER_SECRET'ı olup olmadığını bildiriyor.
+    const host = getHost(hostId);
+    return host?.agentType === "agent" && host.capabilities?.helper === true;
+  }
   return (process.env.HELPER_SECRET ?? "") !== "";
+}
+
+/**
+ * Uzak sunucuda helper'a yalnızca bu alanlar iletilir; fail2ban ve
+ * cron yalnızca yerel sunucuda yönetiliyor (menüde de gizli).
+ * Ajan aynı listeyi ayrıca uyguluyor — merkez atlatılsa bile.
+ */
+export const REMOTE_HELPER_PREFIXES = ["power.", "service.", "compose.", "journal.", "shell."] as const;
+
+export function remoteHelperAllowed(action: string): boolean {
+  return REMOTE_HELPER_PREFIXES.some((prefix) => action.startsWith(prefix));
+}
+
+/**
+ * Çoklu sunucu: etkin sunucu uzaksa istek o sunucudaki helper'a ajan
+ * üzerinden iletilir. Uzak sunucunun HELPER_SECRET'ı ve izin listesi o
+ * sunucuda kalır; panel yalnızca ajana "şu eylemi iste" der. Ajan istemcisi
+ * dinamik yükleniyor: helper pek çok yerden içe aktarılıyor ve istemcinin
+ * bağımlılıklarını her birine taşımanın gereği yok.
+ */
+async function callRemoteHelper(
+  hostId: number,
+  action: HelperAction,
+  args: Record<string, unknown>,
+  actor: { username: string; userId: number },
+  timeoutMs: number,
+  requestId?: string,
+): Promise<HelperResponse> {
+  const host = getHost(hostId);
+  if (!host || host.agentType !== "agent" || !remoteHelperAllowed(action)) {
+    return { ok: false, error: serverT("hosts.errors.unsupported"), hintCode: "unsupported" };
+  }
+  const { agentCall } = await import("@/lib/agent/client");
+  try {
+    return await agentCall<HelperResponse>(host, "helper.call", [action, args, actor, timeoutMs, requestId], {
+      // Ajanın helper'ı beklemesine ek pay: yanıt yolda kaybolmasın.
+      timeoutMs: timeoutMs + 15_000,
+    });
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /**
@@ -108,40 +157,87 @@ function canonical(payload: Record<string, unknown>): string {
  * Unix soketinde ECONNREFUSED tek bir şey demek: dosya VAR ama dinleyen yok.
  * (Dosya olmasaydı ENOENT gelirdi.) İki sebebi olabilir ve ikisi de yazılıyor.
  */
-function explainSocketError(error: Error): string {
+function explainSocketError(error: Error): { error: string; hintCode?: PermissionHintCode } {
   const code = (error as NodeJS.ErrnoException).code;
 
   if (code === "ENOENT") {
-    return (
-      `host-helper soketi yok (${SOCKET_PATH}) — kurulu mu ve compose'da ` +
-      "bağlı mı? Host'ta: sudo host-helper/install.sh"
-    );
+    return { error: serverT("helper.socketMissing", { path: SOCKET_PATH }), hintCode: "socketMissing" };
   }
 
   if (code === "EACCES") {
-    return "host-helper soketine erişim reddedildi — panel kullanıcısı soketin grubunda mı?";
+    return { error: serverT("helper.socketDenied"), hintCode: "socketDenied" };
   }
 
   if (code === "ECONNREFUSED") {
     // Şablon dizesi kullanılıyor: satır sonları mesajın bir parçası ve
     // kaçış dizisi yerine gerçek satır sonu yazmak okunaklı tutuyor.
-    return (
-      `Soket dosyası (${SOCKET_PATH}) duruyor ama onu dinleyen kimse yok.
-İki sebebi olabilir:
-
-1) host-helper çalışmıyor:
-   systemctl status panel-helper
-
-2) helper yeniden başlatıldı ve soketini yeniden yarattı; panel container'ı
-   ise eski dosyaya bağlı kaldı. Docker tek bir DOSYAYI mount ederken yola
-   değil inode'a bağlanır. Bu sürümde soket bir dizinin içine taşındı ve
-   sorun kalıcı olarak çözüldü, ama container eski mount'la çalışıyorsa bir
-   kez yeniden oluşturulmalı:
-   docker compose up -d --force-recreate panel`
-    );
+    return { error: serverT("helper.socketStale", { path: SOCKET_PATH }), hintCode: "socketStale" };
   }
 
-  return error.message;
+  return { error: error.message };
+}
+
+/**
+ * Başarısız yanıta seçili sunucu için yönerge ekler. Kod yanıtın kendisinden
+ * (soket/secret) ya da helper'ın sabit hata metninden (izin listesi) gelir;
+ * eski ajanlar `hintCode` göndermez, metin eşlemesi onları da kapsar.
+ */
+/**
+ * Helper'ın desen uyguladığı "ana argüman" — eyleme özgü, komutta kullanılanla
+ * aynı (panel-helper.py `ACTION_SUBJECT`, native ajan `subjectKey`).
+ */
+const HELPER_SUBJECT: Record<string, string> = {
+  "service.status": "unit",
+  "service.restart": "unit",
+  "service.start": "unit",
+  "service.stop": "unit",
+  "compose.ps": "dir",
+  "compose.config": "dir",
+  "compose.up": "dir",
+  "compose.pull": "dir",
+  "compose.restart": "dir",
+  "compose.down": "dir",
+  "shell.preset": "preset",
+  "shell.exec": "command",
+  "fail2ban.jail": "jail",
+  "fail2ban.unban": "jail",
+  "cron.list": "user",
+};
+
+function helperSubject(action: string, args: Record<string, unknown>): string {
+  const key = HELPER_SUBJECT[action];
+  return key ? String(args[key] ?? "").trim() : "";
+}
+
+function regexEscape(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function withHint(
+  response: HelperResponse,
+  action: HelperAction,
+  hostId: number,
+  args: Record<string, unknown> = {},
+): HelperResponse {
+  if (response.ok || !response.error) return response;
+  let code = response.hintCode ?? helperErrorCode(response.error);
+  if (!code) return response;
+  // Desen reddi compose dışında (kalıp, birim, komut): "dizin" metni yanlış
+  // olurdu; reddedilen argüman ve onu açacak kesin satır gösterilir.
+  const subject = helperSubject(action, args);
+  let allowLines: string[] | undefined;
+  if (code === "patternDenied" && !action.startsWith("compose.")) {
+    code = "argumentDenied";
+    allowLines = subject ? [`${action} ^${regexEscape(subject)}$`] : undefined;
+  }
+  const hint = hintFor(code, {
+    hostId,
+    action: code === "actionDisabled" ? (helperErrorAction(response.error) ?? action) : action,
+    socketPath: SOCKET_PATH,
+    subject,
+    allowLines,
+  });
+  return { ...response, hint };
 }
 
 export async function callHelper(
@@ -152,9 +248,9 @@ export async function callHelper(
   /**
    * İstek kimliği — normalde rastgele, ama çağıran BELİRLEYEBİLİR.
    *
-   * Tek kullanıcısı /api/v1'in `Idempotency-Key` desteği: anahtardan
-   * türetilmiş sabit bir id, helper'ın kendi 5 dakikalık tekrar penceresine
-   * çarpar ve ikinci komut host tarafında reddedilir. Böylece garanti panelin
+   * Şu an onu belirleyen çağıran yok (dış API'nin `Idempotency-Key`
+   * desteği kaldırıldı). Sabit bir id helper'ın kendi 5 dakikalık tekrar
+   * penceresine çarpar ve ikinci komut host tarafında reddedilir. Böylece garanti panelin
    * belleğine değil, protokolün en güvenilir katmanına dayanır.
    *
    * ⚠️ Aynı id ile İKİ FARKLI istek göndermek, ikincisini sessizce
@@ -163,12 +259,27 @@ export async function callHelper(
    */
   requestId?: string,
 ): Promise<HelperResponse> {
+  const hostId = currentHostId();
+  const response = isLocalHost(hostId)
+    ? await callLocalHelper(action, args, actor, timeoutMs, requestId)
+    : await callRemoteHelper(hostId, action, args, actor, timeoutMs, requestId);
+  return withHint(response, action, hostId, args);
+}
+
+/** Bu makinedeki helper soketine doğrudan istek (ajan da bunu kullanır). */
+export async function callLocalHelper(
+  action: HelperAction,
+  args: Record<string, unknown>,
+  actor: { username: string; userId: number },
+  timeoutMs: number = TIMEOUT_MS,
+  requestId?: string,
+): Promise<HelperResponse> {
   const secret = process.env.HELPER_SECRET ?? "";
   if (secret === "") {
     return {
       ok: false,
-      error:
-        "HELPER_SECRET tanımlı değil — host-helper kurulmamış (host-helper/install.sh).",
+      error: serverT("helper.noSecret"),
+      hintCode: "helperMissing",
     };
   }
 
@@ -199,7 +310,7 @@ export async function callHelper(
     };
 
     socket.setTimeout(timeoutMs, () =>
-      finish({ ok: false, error: "host-helper yanıt vermedi (zaman aşımı)" }),
+      finish({ ok: false, error: serverT("helper.timeout") }),
     );
 
     socket.on("connect", () => socket.write(message));
@@ -211,17 +322,17 @@ export async function callHelper(
       try {
         finish(JSON.parse(buffer.slice(0, newline)) as HelperResponse);
       } catch {
-        finish({ ok: false, error: "host-helper geçersiz yanıt döndürdü" });
+        finish({ ok: false, error: serverT("helper.invalidResponse") });
       }
     });
 
     socket.on("error", (error) => {
-      finish({ ok: false, error: explainSocketError(error) });
+      finish({ ok: false, ...explainSocketError(error) });
     });
 
     // Bağlantı yanıt gelmeden kapanırsa sessizce beklememek gerekir.
     socket.on("close", () =>
-      finish({ ok: false, error: "host-helper bağlantısı yanıt vermeden kapandı" }),
+      finish({ ok: false, error: serverT("helper.closed") }),
     );
   });
 }

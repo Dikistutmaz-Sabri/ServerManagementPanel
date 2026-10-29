@@ -8,6 +8,11 @@
  * Tarayıcıda da çalışması gerektiği için bağımlılık kullanmıyor.
  */
 
+import { formatMonth, formatWeekday } from "../i18n/format.ts";
+import type { Dictionary } from "../i18n/locales.ts";
+import type { TFunction } from "../i18n/translate.ts";
+import { fromWallClock, wallClock } from "../time/zone.ts";
+
 export type CronMode =
   | "minutes"
   | "hourly"
@@ -38,31 +43,6 @@ export type CronParts = {
   /** "custom" modunda ham ifade */
   raw: string;
 };
-
-export const WEEKDAY_NAMES = [
-  "Pazar",
-  "Pazartesi",
-  "Salı",
-  "Çarşamba",
-  "Perşembe",
-  "Cuma",
-  "Cumartesi",
-];
-
-export const MONTH_NAMES = [
-  "Ocak",
-  "Şubat",
-  "Mart",
-  "Nisan",
-  "Mayıs",
-  "Haziran",
-  "Temmuz",
-  "Ağustos",
-  "Eylül",
-  "Ekim",
-  "Kasım",
-  "Aralık",
-];
 
 const DEFAULT_PARTS: CronParts = {
   mode: "daily",
@@ -186,30 +166,35 @@ function hhmm(hour: number, minute: number): string {
 }
 
 /** "Her gün saat 04:23'te" gibi bir cümle üretir. */
-export function describeCron(expression: string): string {
+export function describeCron(expression: string, t: TFunction, dict: Dictionary): string {
   const parts = parseCron(expression);
+  const time = hhmm(parts.hour, parts.minute);
 
   switch (parts.mode) {
     case "minutes":
       return parts.everyMinutes === 1
-        ? "Her dakika"
-        : `Her ${parts.everyMinutes} dakikada bir`;
+        ? t("cron.describe.everyMinute")
+        : t("cron.describe.everyMinutes", { count: parts.everyMinutes });
     case "hourly":
       return parts.minute === 0
-        ? "Her saat başı"
-        : `Her saat, ${parts.minute}. dakikada`;
+        ? t("cron.describe.hourTop")
+        : t("cron.describe.hourly", { minute: parts.minute });
     case "daily":
-      return `Her gün saat ${hhmm(parts.hour, parts.minute)}`;
+      return t("cron.describe.daily", { time });
     case "days":
-      return `Her ${parts.everyDays} günde bir saat ${hhmm(parts.hour, parts.minute)}`;
+      return t("cron.describe.days", { count: parts.everyDays, time });
     case "yearly":
-      return `Her yıl ${MONTH_NAMES[parts.month - 1] ?? parts.month} ayının ${parts.monthday}. günü saat ${hhmm(parts.hour, parts.minute)}`;
+      return t("cron.describe.yearly", {
+        month: formatMonth(parts.month, dict),
+        day: parts.monthday,
+        time,
+      });
     case "weekly":
-      return `Her ${WEEKDAY_NAMES[parts.weekday]} saat ${hhmm(parts.hour, parts.minute)}`;
+      return t("cron.describe.weekly", { weekday: formatWeekday(parts.weekday, dict), time });
     case "monthly":
-      return `Her ayın ${parts.monthday}. günü saat ${hhmm(parts.hour, parts.minute)}`;
+      return t("cron.describe.monthly", { day: parts.monthday, time });
     default:
-      return "Özel zamanlama";
+      return t("cron.describe.custom");
   }
 }
 
@@ -256,31 +241,57 @@ function fieldMatches(value: number, field: string): boolean {
 /**
  * Sonraki N çalışma anı. Dakika dakika ilerleyerek eşleşme arar; en fazla
  * 400 gün taranır (yılda bir çalışan ifadeler için yeterli, sonsuz döngü yok).
+ *
+ * `timeZone` verilirse eşleştirme o dilimin DUVAR SAATİNDE yapılır (panelin
+ * `general.timezone`'u — sunucudaki zamanlayıcıyla aynı saat). Verilmezse
+ * çalışma ortamının yerel saati kullanılır.
  */
-export function nextRuns(expression: string, count = 3, from: Date = new Date()): Date[] {
+export function nextRuns(
+  expression: string,
+  count = 3,
+  from: Date = new Date(),
+  timeZone?: string,
+): Date[] {
   const fields = expression.trim().split(/\s+/);
   if (fields.length !== 5) return [];
 
   const [min, hour, dom, month, dow] = fields;
   const results: Date[] = [];
 
-  const cursor = new Date(from.getTime());
-  cursor.setSeconds(0, 0);
-  cursor.setMinutes(cursor.getMinutes() + 1);
+  // İmleç duvar saatini UTC alanlarında taşır; eşleşme anı gerçek ana çevrilir.
+  const cursor = timeZone ? wallClock(from, timeZone) : localWall(from);
+  cursor.setUTCSeconds(0, 0);
+  cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
 
   const limit = 400 * 24 * 60;
   for (let i = 0; i < limit && results.length < count; i++) {
     if (
-      fieldMatches(cursor.getMinutes(), min) &&
-      fieldMatches(cursor.getHours(), hour) &&
-      fieldMatches(cursor.getDate(), dom) &&
-      fieldMatches(cursor.getMonth() + 1, month) &&
-      fieldMatches(cursor.getDay(), dow)
+      fieldMatches(cursor.getUTCMinutes(), min) &&
+      fieldMatches(cursor.getUTCHours(), hour) &&
+      fieldMatches(cursor.getUTCDate(), dom) &&
+      fieldMatches(cursor.getUTCMonth() + 1, month) &&
+      fieldMatches(cursor.getUTCDay(), dow)
     ) {
-      results.push(new Date(cursor.getTime()));
+      results.push(timeZone ? fromWallClock(cursor, timeZone) : localInstant(cursor));
     }
-    cursor.setMinutes(cursor.getMinutes() + 1);
+    cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
   }
 
   return results;
+}
+
+function localWall(date: Date): Date {
+  return new Date(
+    Date.UTC(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours(), date.getMinutes(), date.getSeconds()),
+  );
+}
+
+function localInstant(wall: Date): Date {
+  return new Date(
+    wall.getUTCFullYear(),
+    wall.getUTCMonth(),
+    wall.getUTCDate(),
+    wall.getUTCHours(),
+    wall.getUTCMinutes(),
+  );
 }

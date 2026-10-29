@@ -156,7 +156,9 @@ export async function setSessionCookies(token: string, csrfToken: string, expire
     Arızanın sessiz olması en kötü yanıydı — "parolam yanlış mı" diye
     düşündüren, aslında bir aktarım ayarı.
 
-    Şema `X-Forwarded-Proto`dan okunuyor; başlığı ters vekil (Caddy) koyuyor.
+    Şema `X-Forwarded-Proto`dan okunuyor; başlığı container giriş
+    noktasındaki ön katman koyuyor (`PANEL_TRUST_PROXY=1` ise önündeki vekilden
+    gelen değer korunuyor).
     Başlık yoksa HTTP varsayılıyor: yanlış tarafa düşmenin bedeli asimetrik —
     HTTPS'te `secure` olmayan bir çerez çalışır, tersi çalışmaz.
   */

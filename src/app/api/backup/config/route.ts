@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import { exportConfig, importConfig, type ConfigExport } from "@/lib/backup/config";
 
@@ -8,8 +9,9 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   // Dışa aktarım tüm ayarları içeriyor; `settings.view` yetmez, düzenleme
   // yetkisi isteniyor: bu dosya başka bir kurulumu şekillendirebilir.
-  const guard = await guardApi(request, "settings.edit");
+  const guard = await guardHostApi(request, "settings.edit", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const data = exportConfig();
 
@@ -17,7 +19,7 @@ export async function GET(request: Request) {
     userId: guard.session.user.id,
     username: guard.session.user.username,
     action: "config.export",
-    detail: `${data.settings.length} ayar · ${data.apps.length} kart · ${data.monitors.length} monitör`,
+    detail: serverT("api.backup.exportSummary", { settings: data.settings.length, monitors: data.monitors.length }),
     result: "ok",
   });
 
@@ -31,14 +33,15 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const guard = await guardApi(request, "settings.edit");
+  const guard = await guardHostApi(request, "settings.edit", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   let data: ConfigExport;
   try {
     data = (await request.json()) as ConfigExport;
   } catch {
-    return Response.json({ error: "Dosya geçerli JSON değil." }, { status: 400 });
+    return Response.json({ error: serverT("api.backup.invalidJson") }, { status: 400 });
   }
 
   const outcome = importConfig(data, guard.session.user.username);

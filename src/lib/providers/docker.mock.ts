@@ -163,7 +163,12 @@ export const mockDockerProvider: DockerProvider = {
   },
 
   async images(): Promise<DockerImage[]> {
-    return (await fixture()).images;
+    // Fixture'da `repoDigests` yok; güncelleme kontrolü onu dolaşıyor ve
+    // tanımsız değerde "is not iterable" ile düşüyordu.
+    return (await fixture()).images.map((image) => ({
+      ...image,
+      repoDigests: image.repoDigests ?? [],
+    }));
   },
 
   async volumes(): Promise<DockerVolume[]> {
@@ -215,10 +220,8 @@ export const mockDockerProvider: DockerProvider = {
   // Başarılı dönüyor: MOCK_MODE'un amacı ekranı sınamak ve "Caddy yeniden
   // yüklendi" akışının nasıl göründüğü de sınanabilmeli.
   async runOnce(nameOrId: string, command: string[]) {
-    return {
-      exitCode: 0,
-      output: `MOCK_MODE — çalıştırılmadı: ${nameOrId} $ ${command.join(" ")}`,
-    };
+    const output = `MOCK_MODE — çalıştırılmadı: ${nameOrId} $ ${command.join(" ")}`;
+    return { exitCode: 0, output, stdout: "", stderr: "" };
   },
 
   async runThrowaway(spec) {
@@ -231,6 +234,15 @@ export const mockDockerProvider: DockerProvider = {
         `MOCK_MODE — çalıştırılmadı: ${spec.image} ${spec.cmd.join(" ")}\n` +
         "Gerçek yedekleme için MOCK_MODE kapatılmalı.",
     };
+  },
+
+  async *runThrowawayStream(spec) {
+    yield {
+      type: "line",
+      stream: "stderr",
+      text: `MOCK_MODE — çalıştırılmadı: ${spec.image} ${spec.cmd.join(" ")}`,
+    };
+    yield { type: "exit", exitCode: 1, cancelled: false, timedOut: false };
   },
 
   async imageHistory() {

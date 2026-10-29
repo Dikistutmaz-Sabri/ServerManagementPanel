@@ -1,6 +1,8 @@
 import "server-only";
+import { serverT } from "@/lib/i18n/runtime";
 
 import { readCache, writeCache } from "@/lib/db/cache";
+import { currentHostId, LOCAL_HOST_ID } from "@/lib/hosts/context";
 import { panelImage } from "@/lib/host/self";
 import { getDockerProvider } from "@/lib/providers";
 import {
@@ -35,6 +37,12 @@ import {
 export type { ListeningPort, PortOwner } from "@/lib/security/portmap";
 
 const CACHE_KEY = "security.ports";
+
+/** Sunucu başına önbellek; yerel sunucu eski anahtarı koruyor. */
+function cacheKey(): string {
+  const hostId = currentHostId();
+  return hostId === LOCAL_HOST_ID ? CACHE_KEY : `h${hostId}:${CACHE_KEY}`;
+}
 
 /**
  * Container içinde çalışan sabit script.
@@ -162,7 +170,7 @@ export async function scanListeningPorts(): Promise<PortScan> {
 
   const image = await panelImage();
   if (!image) {
-    return { ...EMPTY, containers, error: "Panel imajı belirlenemedi." };
+    return { ...EMPTY, containers, error: serverT("stacks.noPanelImage") };
   }
 
   let output: string;
@@ -200,7 +208,7 @@ export async function scanListeningPorts(): Promise<PortScan> {
       return {
         ...EMPTY,
         containers,
-        error: result.output.slice(0, 300) || "tarama başarısız",
+        error: result.output.slice(0, 300) || serverT("portsLib.scanFailed"),
       };
     }
     output = result.stdout ?? result.output;
@@ -208,7 +216,7 @@ export async function scanListeningPorts(): Promise<PortScan> {
     return {
       ...EMPTY,
       containers,
-      error: error instanceof Error ? error.message : "tarama çalıştırılamadı",
+      error: error instanceof Error ? error.message : serverT("portsLib.scanExec"),
     };
   }
 
@@ -218,14 +226,14 @@ export async function scanListeningPorts(): Promise<PortScan> {
     .reverse()
     .find((entry) => entry.startsWith("{"));
   if (!line) {
-    return { ...EMPTY, containers, error: "tarama çıktısı ayrıştırılamadı" };
+    return { ...EMPTY, containers, error: serverT("portsLib.parseFailed") };
   }
 
   let parsed: { rows: RawSocket[] };
   try {
     parsed = JSON.parse(line) as typeof parsed;
   } catch {
-    return { ...EMPTY, containers, error: "tarama çıktısı geçerli JSON değil" };
+    return { ...EMPTY, containers, error: serverT("portsLib.notJson") };
   }
 
   const scan: PortScan = {
@@ -234,7 +242,7 @@ export async function scanListeningPorts(): Promise<PortScan> {
     error: null,
   };
 
-  writeCache(CACHE_KEY, scan);
+  writeCache(cacheKey(), scan);
   return scan;
 }
 
@@ -247,7 +255,7 @@ export async function scanListeningPorts(): Promise<PortScan> {
  * ya `ports.scan` işiyle ya da kullanıcının düğmesiyle olur.
  */
 export function cachedPortScan(): CachedPortScan {
-  const cached = readCache<PortScan>(CACHE_KEY);
+  const cached = readCache<PortScan>(cacheKey());
   if (!cached) return { ...EMPTY, updatedAt: null };
   return { ...cached.value, updatedAt: cached.updatedAt };
 }
@@ -286,4 +294,13 @@ async function containerFacts(): Promise<ContainerFacts[]> {
     // Docker okunamazsa port listesi sahipsiz gösterilir; tarama yine çalışır.
     return [];
   }
+}
+
+/**
+ * Panelin host'ta yayınlandığı port — compose bunu env'den okuyor, sabit
+ * değil. Yığın kurulumunda port çakışması uyarısı için kullanılıyor.
+ */
+export function panelPorts(): number[] {
+  const http = Number(process.env.PANEL_HTTP_PORT ?? 8080);
+  return Number.isFinite(http) && http > 0 ? [http] : [];
 }

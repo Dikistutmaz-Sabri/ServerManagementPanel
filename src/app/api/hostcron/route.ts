@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import {
   deleteCron,
   forbiddenCommand,
@@ -10,21 +11,23 @@ import {
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "cron.manage");
+  const guard = await guardHostApi(request, "cron.manage", { localOnly: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   return Response.json(await readCron());
 }
 
 export async function POST(request: Request) {
-  const guard = await guardApi(request, "cron.manage");
+  const guard = await guardHostApi(request, "cron.manage", { localOnly: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const actor = { username: guard.session.user.username, userId: guard.session.user.id };

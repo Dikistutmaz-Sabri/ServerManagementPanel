@@ -1,4 +1,7 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
+import { currentHostId, runWithHost } from "@/lib/hosts/context";
+import { isLocalHost } from "@/lib/hosts/store";
 import { applyFix, checkCompose, type Finding } from "@/lib/compose/checks";
 import {
   applyComposeEdit,
@@ -20,7 +23,7 @@ import {
   type ServiceConfig,
 } from "@/lib/compose/service";
 import { getDockerProvider } from "@/lib/providers";
-import { panelPorts } from "@/lib/security/firewall";
+import { panelPorts } from "@/lib/security/ports";
 import { cachedPortScan } from "@/lib/security/ports";
 import { dockerPublishedPorts, reservedByOthers } from "@/lib/security/portmap";
 
@@ -42,10 +45,11 @@ export const dynamic = "force-dynamic";
 
 /** Okuma `security.view` değil `docker.view` istiyor — bu bir Docker ekranı. */
 async function locate(request: Request, id: string, permission: "docker.view" | "docker.action") {
-  const guard = await guardApi(request, permission);
+  const guard = await guardHostApi(request, permission, { agent: true });
   if (!guard.ok) return { response: guard.response } as const;
 
-  const location = await locateCompose(id);
+  // Bağlam burada kurulamaz (çağırana geçmez); çağıran `enterHost` ile kurar.
+  const location = await runWithHost(guard.hostId, () => locateCompose(id));
   if (!isLocated(location)) {
     return { response: Response.json({ error: location.error }, { status: 409 }) } as const;
   }
@@ -100,7 +104,8 @@ async function checkContext(location: ComposeLocation, containerId: string) {
   return {
     reserved,
     reservedAgeSeconds,
-    panelPorts: panelPorts(),
+    // Panelin portları yalnızca panelin çalıştığı sunucuda dolu sayılır.
+    panelPorts: isLocalHost(currentHostId()) ? panelPorts() : [],
     networks: networks === null ? null : networks.map((entry) => entry.name),
     containerNames: [] as string[],
     published: [...published],
@@ -112,6 +117,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   const id = (await params).id;
   const found = await locate(request, id, "docker.view");
   if ("response" in found) return found.response;
+  enterHost(found.guard.hostId);
 
   const { location } = found;
   const file = await readComposeFile(location);
@@ -125,8 +131,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     return Response.json(
       {
         error:
-          `${location.service} servisi ${location.file} içinde bulunamadı. Dosya, container ` +
-          "oluşturulduktan sonra değişmiş olabilir.",
+          serverT("api.docker.serviceMissing", { service: location.service, file: location.file }),
       },
       { status: 409 },
     );
@@ -141,7 +146,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     location,
     service,
     // `source`: bulgulara satır numarası yazılabilmesi için ham metin (M3.34).
-    findings: checkCompose(doc, { ...context, source: file.text }),
+    findings: checkCompose(doc, { ...context, source: file.text }, serverT),
     dockerPublished: context.published,
     availableNetworks: context.availableNetworks,
     networkMode: networkMode(doc, location.service),
@@ -163,12 +168,19 @@ type EditBody = {
   /** "restore" ise düzenleme değil, `backup` adlı yedeğe dönüş yapılır. */
   action?: string;
   backup?: string;
+  /**
+   * Dosyanın TAMAMI, ham metin (YAML sekmesi). Verilirse alan alan düzenleme
+   * yapılmıyor; metin ayrıştırılıp denetleniyor ve olduğu gibi yazılıyor —
+   * yorumlar ve biçim kullanıcının yazdığı gibi kalsın.
+   */
+  text?: string;
 };
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const id = (await params).id;
   const found = await locate(request, id, "docker.action");
   if ("response" in found) return found.response;
+  enterHost(found.guard.hostId);
 
   const { guard, location } = found;
 
@@ -176,7 +188,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   try {
     body = (await request.json()) as EditBody;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const actor = { username: guard.session.user.username, userId: guard.session.user.id };
@@ -195,44 +207,65 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   if (!doc) return Response.json({ error: `${location.file}: ${error}` }, { status: 422 });
 
   let updated: ServiceConfig | null;
-  try {
-    if (Array.isArray(body.ports)) {
-      setServicePorts(doc, location.service, body.ports.map(normalizePort));
+  let text: string;
+  let checked = doc;
+
+  if (typeof body.text === "string") {
+    text = body.text.replace(/\r\n/g, "\n");
+    const parsed = parseCompose(text);
+    if (!parsed.doc) {
+      return Response.json({ error: `${location.file}: ${parsed.error}` }, { status: 422 });
     }
-    if (Array.isArray(body.networks)) {
-      setServiceNetworks(doc, location.service, body.networks.map(String));
-    }
-    if (Array.isArray(body.environment)) {
-      setServiceEnvironment(
-        doc,
-        location.service,
-        body.environment.map((entry) => ({
-          key: String(entry?.key ?? ""),
-          value: String(entry?.value ?? ""),
-        })),
+    // Container'ın ait olduğu servis dosyadan çıkarılmışsa panel bu
+    // container'ı bir daha bulamaz; bu, YAML sekmesinden yapılacak bir iş değil.
+    updated = readService(parsed.doc, location.service);
+    if (!updated) {
+      return Response.json(
+        { error: serverT("api.docker.serviceMissing", { service: location.service }) },
+        { status: 400 },
       );
     }
-    if (typeof body.restart === "string") {
-      setServiceRestart(doc, location.service, body.restart);
+    checked = parsed.doc;
+  } else {
+    try {
+      if (Array.isArray(body.ports)) {
+        setServicePorts(doc, location.service, body.ports.map(normalizePort));
+      }
+      if (Array.isArray(body.networks)) {
+        setServiceNetworks(doc, location.service, body.networks.map(String));
+      }
+      if (Array.isArray(body.environment)) {
+        setServiceEnvironment(
+          doc,
+          location.service,
+          body.environment.map((entry) => ({
+            key: String(entry?.key ?? ""),
+            value: String(entry?.value ?? ""),
+          })),
+        );
+      }
+      if (typeof body.restart === "string") {
+        setServiceRestart(doc, location.service, body.restart);
+      }
+      for (const fix of body.fixes ?? []) {
+        applyFix(doc, String(fix.service), fix.kind === "logging" ? "logging" : "restart");
+      }
+      updated = readService(doc, location.service);
+      text = stringifyCompose(doc);
+    } catch (mutationError) {
+      return Response.json(
+        { error: mutationError instanceof Error ? mutationError.message : serverT("api.docker.editFailed") },
+        { status: 400 },
+      );
     }
-    for (const fix of body.fixes ?? []) {
-      applyFix(doc, String(fix.service), fix.kind === "logging" ? "logging" : "restart");
-    }
-    updated = readService(doc, location.service);
-  } catch (mutationError) {
-    return Response.json(
-      { error: mutationError instanceof Error ? mutationError.message : "düzenleme başarısız" },
-      { status: 400 },
-    );
   }
 
-  const text = stringifyCompose(doc);
-  const findings: Finding[] = checkCompose(doc, {
+  const findings: Finding[] = checkCompose(checked, {
     ...(await checkContext(location, id)),
     // Satır numaraları DÜZENLENMİŞ metne göre: kullanıcı önizlemede
     // gördüğü dosyada o satırı arayacak, eski dosyada değil.
     source: text,
-  });
+  }, serverT);
 
   // Önizleme: hiçbir şey yazılmıyor, kullanıcı diff'i görüp onaylıyor.
   if (body.preview) {

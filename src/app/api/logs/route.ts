@@ -1,7 +1,8 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import { collectLogs } from "@/lib/logs/collect";
-import { listPatterns, searchLogs } from "@/lib/logs/store";
+import { clearLogs, listPatterns, searchLogs } from "@/lib/logs/store";
 import type { LogKind, LogLevel } from "@/lib/logs/types";
 
 export const dynamic = "force-dynamic";
@@ -39,8 +40,9 @@ function parseSearch(url: URL) {
 }
 
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "logs.view");
+  const guard = await guardHostApi(request, "logs.view", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const url = new URL(request.url);
   const result = searchLogs(parseSearch(url));
@@ -72,8 +74,9 @@ export async function GET(request: Request) {
 
 /** Elle toplama — zamanlanmış turu beklemeden "şimdi topla". */
 export async function POST(request: Request) {
-  const guard = await guardApi(request, "logs.view");
+  const guard = await guardHostApi(request, "logs.view", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const outcome = await collectLogs();
 
@@ -81,9 +84,31 @@ export async function POST(request: Request) {
     userId: guard.session.user.id,
     username: guard.session.user.username,
     action: "logs.collect",
-    detail: `${outcome.collected} satır / ${outcome.sources} kaynak`,
+    detail: serverT("api.logs.collected", { lines: outcome.collected, sources: outcome.sources }),
     result: outcome.errors.length > 0 ? "error" : "ok",
   });
 
   return Response.json({ ok: true, outcome, ...searchLogs({ limit: 200 }) });
+}
+
+/**
+ * "Kayıtları temizle" — seçili sunucunun tüm log satırları. Okuma izni
+ * (`logs.view`) yetmiyor: geçmişi silmek ayar değiştirmekle aynı ağırlıkta.
+ */
+export async function DELETE(request: Request) {
+  const guard = await guardHostApi(request, "settings.edit", { agent: true });
+  if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
+
+  const removed = clearLogs();
+
+  audit({
+    userId: guard.session.user.id,
+    username: guard.session.user.username,
+    action: "logs.clear",
+    detail: serverT("api.logs.cleared", { lines: removed }),
+    result: "ok",
+  });
+
+  return Response.json({ ok: true, removed, ...searchLogs({ limit: 200 }) });
 }

@@ -1,6 +1,10 @@
-import http from "node:http";
-import type { Duplex } from "node:stream";
+import { serverT } from "@/lib/i18n/runtime";
+import { localDockerTransport } from "./transport";
 import { randomBytes } from "node:crypto";
+import { agentCall, agentStream } from "@/lib/agent/client";
+import { currentHostId, LOCAL_HOST_ID } from "@/lib/hosts/context";
+import { getHost } from "@/lib/hosts/store";
+import type { Host } from "@/lib/hosts/types";
 import { getNumber, getString } from "@/lib/settings";
 
 /**
@@ -27,18 +31,37 @@ import { getNumber, getString } from "@/lib/settings";
  * Node süreci olarak çalıştığı (job runner da buna dayanıyor) için modül
  * düzeyinde bir Map yeterli. Sunucusuz bir ortama taşınırsa bu tasarım
  * çalışmaz — orada gerçek bir WebSocket ya da ayrı bir terminal servisi gerekir.
+ *
+ * ## Uzak sunucu (çoklu sunucu)
+ *
+ * Oturum yine BURADA, merkezde ve kullanıcıya bağlı; değişen yalnızca altındaki
+ * G/Ç ucu (`ExecBackend`). Uzak sunucuda exec ajanda açılır: çıktı ajandan
+ * akış olarak gelir, giriş/boyut/kapatma imzalı çağrılarla gider. Ajan kendi
+ * tarafında aynı modülü yerel oturumla kullanır.
  */
 
-const SOCKET_PATH = process.env.DOCKER_SOCKET ?? "/var/run/docker.sock";
+const localDocker = localDockerTransport();
+
+/** Ajanda açılan oturumların sahibi: merkezdeki kullanıcı merkezde denetleniyor. */
+export const AGENT_EXEC_USER = "agent";
+
+/** Oturumun G/Ç ucu: yerelde Docker'ın soketi, uzak sunucuda ajan. */
+type ExecBackend = {
+  write(data: string): void;
+  resize(cols: number, rows: number): Promise<void>;
+  /** Kabuk bittiyse çıkış kodu, sürüyorsa null. */
+  exitCode(): Promise<number | null>;
+  destroy(): void;
+};
 
 /** Çıktı, tüketici bağlanana kadar burada birikir. */
 export type Session = {
   id: string;
-  execId: string;
+  hostId: number;
   containerId: string;
   containerName: string;
   username: string;
-  socket: Duplex;
+  backend: ExecBackend;
   /** SSE tarafına aktarılmayı bekleyen çıktı. */
   pending: Buffer[];
   /** Yeni veri geldiğinde uyandırılacak tüketici. */
@@ -60,7 +83,7 @@ function startReaper() {
     const now = Date.now();
     const timeout = getNumber("docker.exec_idle_minutes") * 60_000;
     for (const session of sessions.values()) {
-      if (now - session.lastSeen > timeout) closeSession(session.id, "boşta kaldı");
+      if (now - session.lastSeen > timeout) closeSession(session.id, serverT("execLib.idle"));
     }
     if (sessions.size === 0 && reaper) {
       clearInterval(reaper);
@@ -71,43 +94,27 @@ function startReaper() {
   reaper.unref?.();
 }
 
-function dockerJson<T>(
+async function dockerJson<T>(
   path: string,
   method: "GET" | "POST",
   body?: unknown,
 ): Promise<{ status: number; data: T | null; raw: string }> {
-  return new Promise((resolve, reject) => {
-    const payload = body === undefined ? null : JSON.stringify(body);
-    const req = http.request(
-      {
-        socketPath: SOCKET_PATH,
-        path,
-        method,
-        timeout: 10_000,
-        headers: payload
-          ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }
-          : undefined,
-      },
-      (res) => {
-        let text = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => (text += chunk));
-        res.on("end", () => {
-          let data: T | null = null;
-          try {
-            data = JSON.parse(text) as T;
-          } catch {
-            // Gövde boş ya da JSON değil.
-          }
-          resolve({ status: res.statusCode ?? 0, data, raw: text });
-        });
-      },
-    );
-    req.on("timeout", () => req.destroy(new Error("Docker soketi zaman aşımına uğradı")));
-    req.on("error", reject);
-    if (payload) req.write(payload);
-    req.end();
+  // Etkileşimli terminal her zaman BU makinenin Docker'ı: uzak sunucuda
+  // oturum ajanda açılır (`exec.*` op'ları), tünel iki yönlü akış taşımaz.
+  const reply = await localDocker.request({
+    method,
+    path,
+    timeoutMs: 10_000,
+    ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
   });
+  const raw = reply.body.toString("utf8");
+  let data: T | null = null;
+  try {
+    data = JSON.parse(raw) as T;
+  } catch {
+    // Gövde boş ya da JSON değil.
+  }
+  return { status: reply.status, data, raw };
 }
 
 export type StartExecOptions = {
@@ -153,7 +160,126 @@ function shellCommand(secim?: string): string[] {
   ];
 }
 
+/** Seçili sunucu ajanla yönetiliyorsa o sunucu; yerel ise null. */
+function remoteAgentHost(): Host | null {
+  const hostId = currentHostId();
+  if (hostId === LOCAL_HOST_ID) return null;
+  const host = getHost(hostId);
+  return host && !host.isLocal && host.agentType === "agent" ? host : null;
+}
+
+function newSession(options: StartExecOptions, hostId: number, backend: ExecBackend): Session {
+  return {
+    id: randomBytes(16).toString("base64url"),
+    hostId,
+    containerId: options.containerId,
+    containerName: options.containerName,
+    username: options.username,
+    backend,
+    pending: [],
+    wake: null,
+    closed: false,
+    exitCode: null,
+    lastSeen: Date.now(),
+    startedAt: Date.now(),
+  };
+}
+
+function pushOutput(session: Session, chunk: Buffer) {
+  session.pending.push(chunk);
+  session.wake?.();
+}
+
+function finishSession(session: Session) {
+  if (session.closed) return;
+  session.closed = true;
+  session.wake?.();
+  // Kayıttan hemen silinmiyor: SSE tarafı kabuk kapandıktan sonra bağlanmış
+  // olabilir ve çıkış kodunu bildirmeden kapanmamalı. Kısa bir tolerans
+  // penceresinden sonra silinince, kapanmış bir oturuma yapılan istekler
+  // 404 alır — "kapandı ama hâlâ 200 dönüyor" hali kafa karıştırıcıydı.
+  setTimeout(() => sessions.delete(session.id), 5_000).unref?.();
+}
+
 export async function startSession(options: StartExecOptions): Promise<Session> {
+  const host = remoteAgentHost();
+  const session = host ? await startRemote(host, options) : await startLocal(options);
+  sessions.set(session.id, session);
+  startReaper();
+  return session;
+}
+
+type ExecFrame = { out?: string; exit?: number | null };
+
+/**
+ * Uzak oturum. Giriş sırası korunmalı: her tuş ayrı bir çağrı olsaydı ayrı
+ * bağlantılar ajana karışık sırayla varabilirdi. Bu yüzden tek kuyruk —
+ * çağrı sürerken gelen girişler birikip bir sonrakinde birlikte gider.
+ */
+async function startRemote(host: Host, options: StartExecOptions): Promise<Session> {
+  const started = await agentCall<{ id: string }>(host, "exec.start", [
+    {
+      containerId: options.containerId,
+      containerName: options.containerName,
+      cols: options.cols,
+      rows: options.rows,
+      shell: options.shell ?? "",
+      user: options.user ?? "",
+    },
+  ]);
+  const remoteId = started.id;
+  const abort = new AbortController();
+  let remoteExit: number | null = null;
+  let buffered = "";
+  let sending = false;
+
+  const flush = async () => {
+    if (sending) return;
+    sending = true;
+    while (buffered) {
+      const data = buffered;
+      buffered = "";
+      try {
+        await agentCall(host, "exec.input", [remoteId, data]);
+      } catch {
+        finishSession(session);
+        buffered = "";
+      }
+    }
+    sending = false;
+  };
+
+  const session = newSession(options, host.id, {
+    write: (data) => {
+      buffered += data;
+      void flush();
+    },
+    resize: async (cols, rows) => {
+      await agentCall(host, "exec.resize", [remoteId, cols, rows]);
+    },
+    exitCode: async () => remoteExit,
+    destroy: () => {
+      abort.abort();
+      void agentCall(host, "exec.close", [remoteId]).catch(() => {});
+    },
+  });
+
+  void (async () => {
+    try {
+      for await (const frame of agentStream<ExecFrame>(host, "exec.output", [remoteId], abort.signal)) {
+        if (typeof frame.out === "string") pushOutput(session, Buffer.from(frame.out, "utf8"));
+        if (frame.exit !== undefined) remoteExit = frame.exit;
+      }
+    } catch {
+      // Ajan bağlantısı koptu: oturum kapanmış sayılır.
+    }
+    finishSession(session);
+  })();
+
+  return session;
+}
+
+async function startLocal(options: StartExecOptions): Promise<Session> {
   const created = await dockerJson<{ Id: string }>(
     `/containers/${encodeURIComponent(options.containerId)}/exec`,
     "POST",
@@ -171,77 +297,49 @@ export async function startSession(options: StartExecOptions): Promise<Session> 
   if (created.status !== 201 || !created.data?.Id) {
     throw new Error(
       created.status === 404
-        ? "container bulunamadı"
+        ? serverT("dockerUpdate.notFound")
         : created.status === 409
-          ? "container çalışmıyor"
-          : `exec oluşturulamadı (${created.status}): ${created.raw.slice(0, 160)}`,
+          ? serverT("execLib.notRunning")
+          : serverT("execLib.createFailed", {
+              status: created.status,
+              raw: created.raw.slice(0, 160),
+            }),
     );
   }
 
   const execId = created.data.Id;
 
   // `/exec/{id}/start` hijack edilmiş bir sokete dönüşür: yanıt gövdesi yerine
-  // ham iki yönlü akış. `node:http`'nin `upgrade` olayı bunu veriyor.
-  const socket = await new Promise<Duplex>((resolve, reject) => {
-    const payload = JSON.stringify({ Detach: false, Tty: true });
-    const req = http.request({
-      socketPath: SOCKET_PATH,
-      path: `/exec/${execId}/start`,
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "content-length": Buffer.byteLength(payload),
-        Connection: "Upgrade",
-        Upgrade: "tcp",
-      },
-    });
-
-    req.on("upgrade", (_res, upgraded) => resolve(upgraded));
-    // Docker bazı sürümlerde yükseltme yapmadan doğrudan akışa geçer.
-    req.on("response", (res) => resolve(res as unknown as Duplex));
-    req.on("error", reject);
-    req.write(payload);
-    req.end();
+  // ham iki yönlü akış (yerel taşımanın `hijack`'i, bkz. docker/transport.ts).
+  const socket = await localDocker.hijack!({
+    method: "POST",
+    path: `/exec/${execId}/start`,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ Detach: false, Tty: true }),
   });
 
-  const session: Session = {
-    id: randomBytes(16).toString("base64url"),
-    execId,
-    containerId: options.containerId,
-    containerName: options.containerName,
-    username: options.username,
-    socket,
-    pending: [],
-    wake: null,
-    closed: false,
-    exitCode: null,
-    lastSeen: Date.now(),
-    startedAt: Date.now(),
-  };
-
-  socket.on("data", (chunk: Buffer) => {
-    session.pending.push(chunk);
-    session.wake?.();
+  const session = newSession(options, LOCAL_HOST_ID, {
+    write: (data) => socket.write(data),
+    resize: async (cols, rows) => {
+      await dockerJson(`/exec/${execId}/resize?h=${rows}&w=${cols}`, "POST");
+    },
+    exitCode: async () => {
+      const info = await dockerJson<{ Running: boolean; ExitCode: number | null }>(
+        `/exec/${execId}/json`,
+        "GET",
+      );
+      return info.data && info.data.Running === false ? (info.data.ExitCode ?? 0) : null;
+    },
+    destroy: () => socket.destroy(),
   });
 
-  const finish = () => {
-    if (session.closed) return;
-    session.closed = true;
-    session.wake?.();
-    // Kayıttan hemen silinmiyor: SSE tarafı kabuk kapandıktan sonra bağlanmış
-    // olabilir ve çıkış kodunu bildirmeden kapanmamalı. Kısa bir tolerans
-    // penceresinden sonra silinince, kapanmış bir oturuma yapılan istekler
-    // 404 alır — "kapandı ama hâlâ 200 dönüyor" hali kafa karıştırıcıydı.
-    setTimeout(() => sessions.delete(session.id), 5_000).unref?.();
-  };
+  socket.on("data", (chunk: Buffer) => pushOutput(session, chunk));
+  const finish = () => finishSession(session);
   socket.on("end", finish);
   socket.on("close", finish);
   socket.on("error", finish);
 
-  sessions.set(session.id, session);
-  startReaper();
-
-  await resizeSession(session.id, options.cols, options.rows);
+  await session.backend.resize(options.cols, options.rows);
   return session;
 }
 
@@ -256,22 +354,18 @@ export function getSession(id: string, username: string): Session | null {
 
 export function writeInput(session: Session, data: string): void {
   if (session.closed) return;
-  session.socket.write(data);
+  session.backend.write(data);
 }
 
 export async function resizeSession(id: string, cols: number, rows: number): Promise<void> {
   const session = sessions.get(id);
   if (!session || session.closed) return;
-  await dockerJson(`/exec/${session.execId}/resize?h=${rows}&w=${cols}`, "POST");
+  await session.backend.resize(cols, rows);
 }
 
 export async function exitCodeOf(session: Session): Promise<number | null> {
   if (session.exitCode !== null) return session.exitCode;
-  const info = await dockerJson<{ Running: boolean; ExitCode: number | null }>(
-    `/exec/${session.execId}/json`,
-    "GET",
-  );
-  if (info.data && info.data.Running === false) session.exitCode = info.data.ExitCode ?? 0;
+  session.exitCode = await session.backend.exitCode();
   return session.exitCode;
 }
 
@@ -280,7 +374,7 @@ export function closeSession(id: string, reason?: string): string | null {
   if (!session) return null;
 
   session.closed = true;
-  session.socket.destroy();
+  session.backend.destroy();
   session.wake?.();
   sessions.delete(id);
   return reason ?? null;
@@ -329,4 +423,18 @@ export function activeSessions(): {
     username: session.username,
     startedAt: session.startedAt,
   }));
+}
+
+/** Ajan tarafı: merkezin açtırdığı oturum; yoksa merkez 404 benzeri hata görür. */
+export function agentSession(id: string): Session {
+  const session = getSession(id, AGENT_EXEC_USER);
+  if (!session) throw new Error(serverT("api.notFound.session"));
+  return session;
+}
+
+/** Ajan tarafı: oturum çıktısı akış olarak; kabuk bitince son çerçeve çıkış kodu. */
+export async function* streamAgentSession(id: string, signal: AbortSignal): AsyncGenerator<ExecFrame> {
+  const session = agentSession(id);
+  for await (const chunk of readOutput(session, signal)) yield { out: chunk };
+  if (!signal.aborted) yield { exit: await exitCodeOf(session) };
 }

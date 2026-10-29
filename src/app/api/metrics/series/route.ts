@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { METRIC_META, isRangeId } from "@/lib/metrics/catalog";
 import { querySeriesForRange } from "@/lib/metrics/query";
 
@@ -13,8 +14,9 @@ export const dynamic = "force-dynamic";
  * söyler; grafik altında "1 saatlik ortalama" yazabilelim diye.
  */
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "metrics.view");
+  const guard = await guardHostApi(request, "metrics.view", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const params = new URL(request.url).searchParams;
 
@@ -28,17 +30,17 @@ export async function GET(request: Request) {
   const unknown = requested.filter((metric) => !(metric in METRIC_META));
   if (unknown.length > 0) {
     return Response.json(
-      { error: `bilinmeyen metrik: ${unknown.join(", ")}` },
+      { error: serverT("api.unknownMetric", { names: unknown.join(", ") }) },
       { status: 400 },
     );
   }
   if (requested.length === 0) {
-    return Response.json({ error: "metrics parametresi gerekli" }, { status: 400 });
+    return Response.json({ error: serverT("api.metricsRequired") }, { status: 400 });
   }
 
   const range = params.get("range") ?? "24h";
   if (!isRangeId(range)) {
-    return Response.json({ error: "geçersiz aralık" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRange") }, { status: 400 });
   }
 
   // `label` isteğe bağlı: etiketli metriklerde tek bir kaynağın (container,

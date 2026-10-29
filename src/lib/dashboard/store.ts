@@ -1,12 +1,14 @@
 import "server-only";
 
 import { getDb } from "@/lib/db/client";
+import { currentDictionary, serverT } from "@/lib/i18n/runtime";
+import { translateLoose } from "@/lib/i18n/translate";
 import type { PermissionKey } from "@/lib/auth/types";
-import { findWidget, WIDGETS, type WidgetPlacement } from "./catalog";
+import { findWidget, isWidgetSize, WIDGETS, type WidgetPlacement, type WidgetSize } from "./catalog";
 
 /** M3.13 — kullanıcının gösterge paneli düzeni. */
 
-type Row = { widget_key: string; position: number; visible: number };
+type Row = { widget_key: string; position: number; visible: number; size: string | null };
 
 /**
  * Kullanıcının etkin düzeni.
@@ -18,23 +20,27 @@ type Row = { widget_key: string; position: number; visible: number };
  */
 export function layoutFor(userId: number, permissions: PermissionKey[]): WidgetPlacement[] {
   const rows = getDb()
-    .prepare("SELECT widget_key, position, visible FROM dashboard_widgets WHERE user_id = ?")
+    .prepare("SELECT widget_key, position, visible, size FROM dashboard_widgets WHERE user_id = ?")
     .all(userId) as Row[];
+  return resolveLayout(rows, permissions);
+}
 
+function resolveLayout(rows: Row[], permissions: PermissionKey[]): WidgetPlacement[] {
   const saved = new Map(rows.map((row) => [row.widget_key, row]));
 
   const allowed = WIDGETS.filter(
     (widget) => !widget.permission || permissions.includes(widget.permission),
   );
 
+  const dict = currentDictionary();
   return allowed
     .map((widget, index) => {
       const row = saved.get(widget.key);
       return {
         key: widget.key,
-        label: widget.label,
-        description: widget.description,
-        wide: widget.wide,
+        label: translateLoose(dict, `dashboard.widget.${widget.key}.label`),
+        description: translateLoose(dict, `dashboard.widget.${widget.key}.description`),
+        size: row && isWidgetSize(row.size) ? row.size : widget.size,
         visible: row ? row.visible === 1 : widget.visible,
         // Kaydı olmayan widget kataloğun sonuna değil, kataloğdaki kendi
         // sırasına göre büyük bir taban değerin üstüne yerleşiyor: sıralaması
@@ -47,22 +53,25 @@ export function layoutFor(userId: number, permissions: PermissionKey[]): WidgetP
       key: entry.key,
       label: entry.label,
       description: entry.description,
-      wide: entry.wide,
+      size: entry.size,
       visible: entry.visible,
     }));
 }
 
-export type LayoutInput = { key: string; visible: boolean }[];
+export type LayoutInput = { key: string; visible: boolean; size?: WidgetSize }[];
 
 export function validateLayout(input: LayoutInput): string | null {
-  if (!Array.isArray(input)) return "Düzen listesi bekleniyordu.";
-  if (input.length === 0) return "Düzen boş olamaz.";
-  if (input.length > WIDGETS.length) return "Düzende tanımsız widget var.";
+  if (!Array.isArray(input)) return serverT("dashboard.layout.expectedList");
+  if (input.length === 0) return serverT("dashboard.layout.empty");
+  if (input.length > WIDGETS.length) return serverT("dashboard.layout.tooMany");
 
   const seen = new Set<string>();
   for (const entry of input) {
-    if (!findWidget(entry.key)) return `Bilinmeyen widget: ${entry.key}`;
-    if (seen.has(entry.key)) return `Widget iki kez geçiyor: ${entry.key}`;
+    if (!findWidget(entry.key)) return serverT("dashboard.layout.unknown", { key: entry.key });
+    if (seen.has(entry.key)) return serverT("dashboard.layout.duplicate", { key: entry.key });
+    if (entry.size !== undefined && !isWidgetSize(entry.size)) {
+      return serverT("dashboard.layout.badSize", { key: entry.key });
+    }
     seen.add(entry.key);
   }
   return null;
@@ -76,18 +85,32 @@ export function validateLayout(input: LayoutInput): string | null {
  * geride kalmasına ve sıralamanın sessizce bozulmasına yol açardı.
  */
 export function saveLayout(userId: number, input: LayoutInput, now: number): void {
+  writeRows("dashboard_widgets", "user_id", userId, input, now);
+}
+
+/** Tablo ve sütun adları sabit — çağıran yalnızca `saveLayout`. */
+function writeRows(
+  table: "dashboard_widgets",
+  owner: "user_id",
+  ownerValue: number,
+  input: LayoutInput,
+  now: number,
+): void {
   const db = getDb();
   // `node:sqlite` DatabaseSync'te `.transaction()` yardımcısı yok; işlem
   // sınırları elle yönetiliyor (projedeki diğer çok adımlı yazmalarla aynı).
   db.exec("BEGIN IMMEDIATE");
   try {
-    db.prepare("DELETE FROM dashboard_widgets WHERE user_id = ?").run(userId);
+    db.prepare(`DELETE FROM ${table} WHERE ${owner} = ?`).run(ownerValue);
     const insert = db.prepare(
-      `INSERT INTO dashboard_widgets (user_id, widget_key, position, visible, updated_at)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO ${table} (${owner}, widget_key, position, visible, size, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     );
     input.forEach((entry, index) => {
-      insert.run(userId, entry.key, index, entry.visible ? 1 : 0, now);
+      // Varsayılanla aynı boyut NULL yazılıyor: katalogda varsayılan
+      // değişirse, boyutu hiç seçmemiş kullanıcı yenisini görsün.
+      const size = entry.size && entry.size !== findWidget(entry.key)?.size ? entry.size : null;
+      insert.run(ownerValue, entry.key, index, entry.visible ? 1 : 0, size, now);
     });
     db.exec("COMMIT");
   } catch (error) {

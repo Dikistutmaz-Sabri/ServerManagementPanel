@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import { fail2banState, failedLogins, unban } from "@/lib/security/fail2ban";
 import { auditSshKeys } from "@/lib/security/sshkeys";
@@ -21,10 +22,15 @@ export const dynamic = "force-dynamic";
  * yavaş parçayı beklemesi demek olurdu.
  */
 export async function GET(request: Request) {
-  const guard = await guardApi(request, "security.view");
-  if (!guard.ok) return guard.response;
-
   const mode = new URL(request.url).searchParams.get("mode");
+  // SSH denetimi seçili sunucuda çalışır; diğer izleyiciler yerel sunucuya özgü.
+  const guard = await guardHostApi(
+    request,
+    "security.view",
+    mode === "ssh" ? { agent: true } : { localOnly: true },
+  );
+  if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   switch (mode) {
     case "fail2ban":
@@ -46,14 +52,15 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const guard = await guardApi(request, "security.manage");
+  const guard = await guardHostApi(request, "security.manage", { localOnly: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const action = String(body.action ?? "");
@@ -129,5 +136,5 @@ export async function POST(request: Request) {
     return Response.json({ ok: true, forwards: storedForwards() });
   }
 
-  return Response.json({ error: "Bilinmeyen işlem." }, { status: 400 });
+  return Response.json({ error: serverT("api.unknownAction") }, { status: 400 });
 }

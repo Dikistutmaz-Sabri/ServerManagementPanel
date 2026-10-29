@@ -1,16 +1,19 @@
 import "server-only";
 
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 
 import { dataDir } from "@/lib/db/client";
 import { panelDataVolume } from "@/lib/host/self";
+import { onHost } from "@/lib/hosts/on-host";
+import { serverT } from "@/lib/i18n/runtime";
 import { getDockerProvider } from "@/lib/providers";
 import { getString } from "@/lib/settings";
-import { elevatedList, isPermissionError } from "./elevated";
-import { checkPath } from "./paths";
+import { elevatedList, elevatedResolve, isPermissionError } from "./elevated";
+import { allowedRoots, checkPath, forbiddenPath, hostRoot } from "./paths";
+import { insideRoots, LinkLoopError, resolveHostPath } from "./resolve";
 
 /**
  * M3.5 — yazma tarafı.
@@ -47,18 +50,66 @@ export type WriteOutcome = { ok: boolean; message: string };
  * yerine çöp bir dizin üretiyordu. Bind vermeden önce klasörün varlığını
  * sormak bunun tek çaresi.
  */
-async function parentExists(parentHostPath: string): Promise<boolean> {
-  const check = checkPath(parentHostPath);
-  if (!check.ok) return false;
-
+async function parentExists(realHostPath: string): Promise<boolean> {
+  const containerPath = path.posix.join(hostRoot(), realHostPath);
   try {
-    return (await stat(check.containerPath)).isDirectory();
+    return (await stat(containerPath)).isDirectory();
   } catch (error) {
     // Panel kullanıcısı göremiyorsa root container'a sor.
     if (!isPermissionError(error)) return false;
-    const listing = await elevatedList(check.containerPath, 1);
+    const listing = await elevatedList(containerPath, 1);
     return !("error" in listing);
   }
+}
+
+/** Host yolundaki tek parça bağ mı; bağsa hedefi (resolve.ts sözleşmesi). */
+function readHostLink(hostPath: string): string | null {
+  const full = path.posix.join(hostRoot(), hostPath);
+  try {
+    return lstatSync(full).isSymbolicLink() ? readlinkSync(full) : null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
+/** Bağları çözülmüş host yolu; panel kullanıcısı göremiyorsa root container. */
+async function resolveOnHost(hostPath: string): Promise<{ resolved: string } | { error: string }> {
+  try {
+    return { resolved: resolveHostPath(hostPath, readHostLink) };
+  } catch (error) {
+    if (error instanceof LinkLoopError) return { error: serverT("paths.linkLoop", { path: hostPath }) };
+    if (!isPermissionError(error)) return { error: String((error as Error).message ?? error) };
+    return elevatedResolve(hostPath);
+  }
+}
+
+/**
+ * Bind edilecek GERÇEK üst klasör (güvenlik incelemesi 2026-10-14).
+ *
+ * Docker bind kaynağındaki sembolik bağları host'ta çözer: izinli kökteki
+ * `bag → /etc` üzerinden yazma kök dışına çıkardı. Yol burada çözülür,
+ * çözülmüş hâli de izinli köklerde olmalı ve bind'a o verilir. Köklerin
+ * kendileri bağ olabilir (`/data → /mnt/disk`): çözülmüş hâlleri de kök sayılır.
+ * Native ajandaki karşılığı `agent/internal/files/paths.go` (`Parent`).
+ */
+async function realParent(parentHostPath: string): Promise<{ path: string } | { error: string }> {
+  const result = await resolveOnHost(parentHostPath);
+  if ("error" in result) return result;
+  const resolved = result.resolved;
+  if (resolved === parentHostPath) return { path: resolved };
+
+  const roots = allowedRoots();
+  const realRoots = [...roots];
+  for (const root of roots) {
+    const real = await resolveOnHost(root);
+    if (!("error" in real)) realRoots.push(real.resolved);
+  }
+  if (forbiddenPath(resolved) || !insideRoots(resolved, realRoots)) {
+    return { error: serverT("paths.linkOutside", { path: parentHostPath, target: resolved }) };
+  }
+  return { path: resolved };
 }
 
 async function runInParent(
@@ -66,17 +117,20 @@ async function runInParent(
   cmd: string[],
   extraBinds: string[] = [],
 ): Promise<WriteOutcome> {
-  if (!(await parentExists(parentHostPath))) {
+  const real = await realParent(parentHostPath);
+  if ("error" in real) return { ok: false, message: real.error };
+
+  if (!(await parentExists(real.path))) {
     return {
       ok: false,
-      message: `Hedef klasör bulunamadı: ${parentHostPath}`,
+      message: serverT("fileWrite.parentMissing", { path: parentHostPath }),
     };
   }
 
   const result = await getDockerProvider().runThrowaway({
     image: image(),
     cmd,
-    binds: [`${parentHostPath}:${WORK}`, ...extraBinds],
+    binds: [`${real.path}:${WORK}`, ...extraBinds],
     env: {},
     namePrefix: "panel-files",
     timeoutMs: 120_000,
@@ -84,7 +138,10 @@ async function runInParent(
 
   return {
     ok: result.exitCode === 0,
-    message: result.exitCode === 0 ? "Tamam." : result.output.slice(0, 500) || "Komut başarısız.",
+    message:
+      result.exitCode === 0
+        ? serverT("docker.installer.ok")
+        : result.output.slice(0, 500) || serverT("fileWrite.commandFailed"),
   };
 }
 
@@ -92,7 +149,7 @@ async function runInParent(
 function resolveTarget(rawPath: string): { parent: string; name: string } | { error: string } {
   const check = checkPath(rawPath);
   if (!check.ok) return { error: check.error };
-  if (check.hostPath === "/") return { error: "Kök dizin üzerinde işlem yapılamaz." };
+  if (check.hostPath === "/") return { error: serverT("fileWrite.rootForbidden") };
 
   const parent = path.posix.dirname(check.hostPath);
   const parentCheck = checkPath(parent);
@@ -101,14 +158,14 @@ function resolveTarget(rawPath: string): { parent: string; name: string } | { er
   return { parent, name: path.posix.basename(check.hostPath) };
 }
 
-export async function createDirectory(rawPath: string): Promise<WriteOutcome> {
+export async function localCreateDirectory(rawPath: string): Promise<WriteOutcome> {
   const target = resolveTarget(rawPath);
   if ("error" in target) return { ok: false, message: target.error };
 
   return runInParent(target.parent, ["mkdir", "-p", path.posix.join(WORK, target.name)]);
 }
 
-export async function removeEntry(rawPath: string, recursive: boolean): Promise<WriteOutcome> {
+export async function localRemoveEntry(rawPath: string, recursive: boolean): Promise<WriteOutcome> {
   const target = resolveTarget(rawPath);
   if ("error" in target) return { ok: false, message: target.error };
 
@@ -118,16 +175,16 @@ export async function removeEntry(rawPath: string, recursive: boolean): Promise<
   return runInParent(target.parent, [...args, path.posix.join(WORK, target.name)]);
 }
 
-export async function renameEntry(rawPath: string, newName: string): Promise<WriteOutcome> {
+export async function localRenameEntry(rawPath: string, newName: string): Promise<WriteOutcome> {
   const target = resolveTarget(rawPath);
   if ("error" in target) return { ok: false, message: target.error };
 
   const clean = newName.trim();
-  if (clean.length === 0) return { ok: false, message: "Yeni ad boş olamaz." };
+  if (clean.length === 0) return { ok: false, message: serverT("fileWrite.nameEmpty") };
   // Yeni ad bir YOL değil, bir AD. `/` ya da `..` içeren bir "ad", dosyayı
   // izinli kökün dışına taşımanın yolu olurdu.
   if (clean.includes("/") || clean === "." || clean === "..") {
-    return { ok: false, message: "Yeni ad '/' içeremez." };
+    return { ok: false, message: serverT("fileWrite.nameSlash") };
   }
 
   return runInParent(target.parent, [
@@ -137,13 +194,13 @@ export async function renameEntry(rawPath: string, newName: string): Promise<Wri
   ]);
 }
 
-export async function changeMode(rawPath: string, mode: string): Promise<WriteOutcome> {
+export async function localChangeMode(rawPath: string, mode: string): Promise<WriteOutcome> {
   const target = resolveTarget(rawPath);
   if ("error" in target) return { ok: false, message: target.error };
 
   const clean = mode.trim();
   if (!/^[0-7]{3,4}$/.test(clean)) {
-    return { ok: false, message: "İzin sekizlik olmalı (ör. 644 ya da 0755)." };
+    return { ok: false, message: serverT("fileWrite.modeOctal") };
   }
 
   return runInParent(target.parent, ["chmod", clean, path.posix.join(WORK, target.name)]);
@@ -164,11 +221,11 @@ export async function removeFilesIn(
 ): Promise<WriteOutcome> {
   const check = checkPath(parentHostPath);
   if (!check.ok) return { ok: false, message: check.error };
-  if (names.length === 0) return { ok: true, message: "Silinecek dosya yok." };
+  if (names.length === 0) return { ok: true, message: serverT("fileWrite.nothingToDelete") };
 
   const clean = names.filter((name) => !name.includes("/") && name !== "." && name !== "..");
   if (clean.length !== names.length) {
-    return { ok: false, message: "Dosya adlarından biri geçersiz." };
+    return { ok: false, message: serverT("fileWrite.invalidName") };
   }
 
   // `rm -f --` : sonrasındaki her şey dosya adı, bayrak değil. "-rf" adlı bir
@@ -188,7 +245,7 @@ export async function removeFilesIn(
  * sonra o volume geçici container'a salt-okunur bağlanıp hedefe kopyalanıyor.
  * Ara dosya her durumda siliniyor.
  */
-export async function writeFile(
+export async function localWriteFile(
   rawPath: string,
   content: Buffer,
 ): Promise<WriteOutcome> {
@@ -199,8 +256,7 @@ export async function writeFile(
   if (!volume) {
     return {
       ok: false,
-      message:
-        "Panel veri volume'ü bulunamadı; dosya yazma bu kurulumda kullanılamıyor.",
+      message: serverT("fileWrite.noPanelVolume"),
     };
   }
 
@@ -225,4 +281,30 @@ export async function writeFile(
   } finally {
     rmSync(tempPath, { force: true });
   }
+}
+
+// --- Çoklu sunucu -------------------------------------------------------------
+//
+// Yazma işlemleri seçili sunucuda yapılır: uzak sunucuda iş (geçici container
+// ve ara dosya dahil) o sunucunun ajanına yaptırılır — ara dosya merkezin veri
+// volume'ünde dururken uzak sunucudaki container onu göremezdi.
+
+export function createDirectory(rawPath: string): Promise<WriteOutcome> {
+  return onHost("files.mkdir", [rawPath], () => localCreateDirectory(rawPath));
+}
+
+export function removeEntry(rawPath: string, recursive: boolean): Promise<WriteOutcome> {
+  return onHost("files.remove", [rawPath, recursive], () => localRemoveEntry(rawPath, recursive));
+}
+
+export function renameEntry(rawPath: string, newName: string): Promise<WriteOutcome> {
+  return onHost("files.rename", [rawPath, newName], () => localRenameEntry(rawPath, newName));
+}
+
+export function changeMode(rawPath: string, mode: string): Promise<WriteOutcome> {
+  return onHost("files.chmod", [rawPath, mode], () => localChangeMode(rawPath, mode));
+}
+
+export function writeFile(rawPath: string, content: Buffer): Promise<WriteOutcome> {
+  return onHost("files.write", [rawPath, content], () => localWriteFile(rawPath, content));
 }

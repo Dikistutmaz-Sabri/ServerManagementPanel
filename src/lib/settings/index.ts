@@ -1,11 +1,13 @@
 import "server-only";
 
 import { getDb } from "@/lib/db/client";
+import { currentHostIdOrNull, hostSettingsOverlay, runWithHost } from "@/lib/hosts/context";
 import { decryptSecret, encryptSecret } from "@/lib/crypto";
 import { audit } from "@/lib/auth/audit";
-import { sanitizeRichText } from "@/lib/richtext";
 import { findSetting, settingDefs } from "@/settings.schema";
 import { serverT } from "@/lib/i18n/runtime";
+import { isLocale } from "@/locales";
+import { applyProcessTimeZone, isValidTimeZone, TIMEZONE_SETTING } from "@/lib/time/zone";
 import type { ResolvedSetting, SettingDef, SettingScope } from "./types";
 
 /**
@@ -38,15 +40,6 @@ function parseValue(def: SettingDef, raw: string): string | number | boolean {
 
 function serializeValue(def: SettingDef, value: unknown): string {
   if (def.type === "bool") return value ? "1" : "0";
-  /*
-    Zengin metin DEPOLANIRKEN temizleniyor, yalnızca çizilirken değil (M3.45).
-
-    İstemci de temizliyor ama oraya güvenmek, uç noktayı doğrudan çağıran
-    birine kapıyı açık bırakmak olurdu. Bu değer anonim karşılama sayfasında
-    HTML olarak çiziliyor; kaydın kendisinin temiz olması, sonradan eklenecek
-    ikinci bir okuyucunun da güvende olması demek.
-  */
-  if (def.type === "richtext") return sanitizeRichText(String(value));
   return String(value);
 }
 
@@ -72,6 +65,10 @@ export function validateValue(def: SettingDef, value: unknown): string | null {
       return def.options?.includes(String(value))
         ? null
         : serverT("settings.validation.enum");
+    case "locale":
+      return isLocale(value) ? null : serverT("settings.validation.locale");
+    case "timezone":
+      return isValidTimeZone(value) ? null : serverT("settings.validation.timezone");
     case "cron": {
       const parts = String(value).trim().split(/\s+/);
       return parts.length === 5 ? null : serverT("settings.validation.cron");
@@ -146,8 +143,8 @@ function rowToValue(def: SettingDef, row: Row): string | number | boolean | null
       if (!unreadable.has(def.key)) {
         unreadable.add(def.key);
         console.error(
-          `[settings] "${def.key}" şifresi çözülemedi — MASTER_KEY, bu değer ` +
-            "kaydedildiğindekinden farklı. Eski anahtar geri konmalı ya da değer yeniden girilmeli.",
+          `[settings] "${def.key}" şifresi çözülemedi — MASTER_KEY, bu değer ` + // i18n-ignore — operatör logu
+            "kaydedildiğindekinden farklı. Eski anahtar geri konmalı ya da değer yeniden girilmeli.", // i18n-ignore — operatör logu
         );
       }
       return null;
@@ -166,6 +163,18 @@ export function getSetting<T = string | number | boolean>(
   const def = findSetting(key);
   if (!def) throw new Error(serverT("settings.validation.unknownKey", { key }));
 
+  if (!scope) {
+    // Ajan tarafı: merkez bu istek için ayarları çözüp gönderdi; ajanın kendi
+    // veritabanındaki (boş) değerlere bakılmaz.
+    const overlay = hostSettingsOverlay();
+    if (overlay && key in overlay) return overlay[key] as T;
+    if (def.hostScoped) {
+      // Etkin sunucu yoksa (D1) sunucu ezmesi yok — global değer geçerli.
+      const hostId = currentHostIdOrNull();
+      if (hostId !== null) scope = { type: "host", id: String(hostId) };
+    }
+  }
+
   if (scope) {
     const row = readRow(key, scope.type, scope.id);
     if (row) {
@@ -183,6 +192,22 @@ export function getSetting<T = string | number | boolean>(
   return def.default as T;
 }
 
+/**
+ * Bir sunucu için gizli olmayan tüm ayarların etkin değerleri — ajana her
+ * istekte katman olarak gönderilir. Sırlar (bildirim anahtarları vb.) hiçbir
+ * zaman ajana gitmez; ajanın çalıştırdığı kod onlara ihtiyaç duymaz.
+ */
+export function resolvedSettingsFor(hostId: number): Record<string, unknown> {
+  return runWithHost(hostId, () => {
+    const out: Record<string, unknown> = {};
+    for (const def of settingDefs) {
+      if (def.type === "secret") continue;
+      out[def.key] = getSetting(def.key);
+    }
+    return out;
+  });
+}
+
 export function getNumber(key: string, scope?: { type: SettingScope; id: string }): number {
   return Number(getSetting(key, scope));
 }
@@ -193,6 +218,17 @@ export function getBool(key: string, scope?: { type: SettingScope; id: string })
 
 export function getString(key: string, scope?: { type: SettingScope; id: string }): string {
   return String(getSetting(key, scope));
+}
+
+/**
+ * Yalnızca o sunucuya özel olarak girilmiş değer; yoksa null. Genel değere
+ * düşülmez — panelin kendi adresi gibi ayarlar uzak sunucuya taşınmasın.
+ */
+export function getHostOnlyString(key: string, hostId: number): string | null {
+  const def = findSetting(key);
+  const row = def ? readRow(key, "host", String(hostId)) : undefined;
+  const value = def && row ? rowToValue(def, row) : null;
+  return value === null ? null : String(value);
 }
 
 export type SetResult = { ok: true } | { ok: false; error: string };
@@ -251,11 +287,21 @@ export function setSetting(
     targetId: scopeId || key,
     detail:
       def.type === "secret"
-        ? `${key}: (gizli değer güncellendi)`
+        ? serverT("settingsLib.secretUpdated", { key })
         : `${key}: ${previous} → ${String(value)}`,
   });
 
+  afterChange(key);
   return { ok: true };
+}
+
+/**
+ * Yazımdan sonra süreç düzeyinde uygulanması gereken ayarlar. Saat dilimi
+ * `process.env.TZ`'ye yansır: zamanlayıcılar yeniden başlatmadan yeni saate
+ * bakar (bkz. `lib/time/zone.ts`).
+ */
+function afterChange(key: string): void {
+  if (key === TIMEZONE_SETTING) applyProcessTimeZone(getString(key));
 }
 
 export function resetSetting(
@@ -274,9 +320,10 @@ export function resetSetting(
     username: options.updatedBy,
     action: "settings.reset",
     targetId: key,
-    detail: `varsayılana döndürüldü (${String(def.default)})`,
+    detail: serverT("settingsLib.reset", { value: String(def.default) }),
   });
 
+  afterChange(key);
   return { ok: true };
 }
 

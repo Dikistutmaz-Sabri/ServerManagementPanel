@@ -1,10 +1,13 @@
 import "server-only";
 
+import { onHost } from "@/lib/hosts/on-host";
 import { getNumber } from "@/lib/settings";
+import { serverT } from "@/lib/i18n/runtime";
 import {
   mysqlQuery,
   mysqlStructure,
   mysqlTables,
+  parseKeyspace,
   pgQuery,
   pgStructure,
   pgTables,
@@ -12,7 +15,9 @@ import {
   redisQuery,
   toQueryResult,
   type NetConfig,
+  type RawRunner,
 } from "./drivers/network";
+import { execQuery, execRaw } from "./exec/runner";
 import { sqliteRun, sqliteStructure, sqliteTables, toResult } from "./drivers/sqlite";
 import { analyzeSql, applyLimit } from "./sql-guard";
 import type { ConnectionSecrets } from "./store";
@@ -47,13 +52,13 @@ export type RunOutcome =
   | { ok: true; result: QueryResult }
   | { ok: false; error: string; needsConfirmation?: boolean; dangers?: string[] };
 
-export async function runQuery(
+export async function localRunQuery(
   connection: ConnectionSecrets,
   sql: string,
   options: RunOptions = {},
 ): Promise<RunOutcome> {
   const trimmed = sql.trim();
-  if (trimmed.length === 0) return { ok: false, error: "Sorgu boş." };
+  if (trimmed.length === 0) return { ok: false, error: serverT("dbadmin.emptyQuery") };
 
   const analysis = analyzeSql(trimmed);
 
@@ -63,7 +68,7 @@ export async function runQuery(
   if (analysis.statementCount > 1) {
     return {
       ok: false,
-      error: "Tek seferde yalnızca bir ifade çalıştırılabilir. Noktalı virgülleri ayır.",
+      error: serverT("dbadmin.singleStatement"),
     };
   }
 
@@ -72,16 +77,14 @@ export async function runQuery(
   if (writes && !connection.writable) {
     return {
       ok: false,
-      error:
-        `"${connection.name}" bağlantısı salt-okunur. Yazma için bağlantı ayarlarından ` +
-        "'yazılabilir' işaretlenmeli — izin tek başına yetmiyor, bu bilinçli bir çift kapı.",
+      error: serverT("dbadmin.readOnly", { name: connection.name }),
     };
   }
 
   if (analysis.dangers.length > 0 && !options.confirmed) {
     return {
       ok: false,
-      error: "Bu ifade ek onay istiyor.",
+      error: serverT("dbadmin.needsConfirm"),
       needsConfirmation: true,
       dangers: analysis.dangers,
     };
@@ -94,6 +97,10 @@ export async function runQuery(
   const started = Date.now();
 
   try {
+    if (viaExec(connection)) {
+      const raw = await execQuery(connection, finalSql, writes);
+      return { ok: true, result: toQueryResult(raw, Date.now() - started, limit) };
+    }
     switch (connection.engine) {
       case "sqlite": {
         const raw = await sqliteRun(connection.host, finalSql, writes);
@@ -112,14 +119,46 @@ export async function runQuery(
         return { ok: true, result: toQueryResult(raw, Date.now() - started, limit) };
       }
       default:
-        return { ok: false, error: "Bilinmeyen motor." };
+        return { ok: false, error: serverT("dbadmin.unknownEngine") };
     }
   } catch (error) {
     return { ok: false, error: describe(error) };
   }
 }
 
-export async function listTables(connection: ConnectionSecrets): Promise<DbTable[]> {
+/**
+ * Envanterdeki sunucular (docker/native) sürücüyle değil istemci CLI'ıyla
+ * okunur (bkz. `exec/runner.ts`). Bu iş MERKEZDE yapılır: Docker sağlayıcısı
+ * seçili sunucuya kendisi yönlendiriyor, ajana ayrıca op gerekmiyor.
+ */
+function viaExec(connection: ConnectionSecrets): boolean {
+  return connection.transport === "docker" || connection.transport === "native";
+}
+
+function execRunner(connection: ConnectionSecrets): RawRunner {
+  return (sql) => execQuery(connection, sql, false);
+}
+
+async function execListTables(connection: ConnectionSecrets): Promise<DbTable[]> {
+  switch (connection.engine) {
+    case "postgres":
+      return pgTables(execRunner(connection));
+    case "mysql": {
+      const tables = await mysqlTables(execRunner(connection));
+      // Envanterde bir veritabanı seçiliyse yalnız onun tabloları.
+      return connection.database ? tables.filter((table) => table.schema === connection.database) : tables;
+    }
+    case "redis": {
+      const { stdout } = await execRaw(connection, "INFO keyspace");
+      return parseKeyspace(stdout);
+    }
+    default:
+      return [];
+  }
+}
+
+export async function localListTables(connection: ConnectionSecrets): Promise<DbTable[]> {
+  if (viaExec(connection)) return execListTables(connection);
   switch (connection.engine) {
     case "sqlite":
       return sqliteTables(connection.host);
@@ -134,11 +173,17 @@ export async function listTables(connection: ConnectionSecrets): Promise<DbTable
   }
 }
 
-export async function tableStructure(
+export async function localTableStructure(
   connection: ConnectionSecrets,
   schema: string,
   table: string,
 ): Promise<DbStructure> {
+  if (viaExec(connection) && connection.engine === "postgres") {
+    return pgStructure(execRunner(connection), schema, table);
+  }
+  if (viaExec(connection) && connection.engine === "mysql") {
+    return mysqlStructure(execRunner(connection), schema, table);
+  }
   switch (connection.engine) {
     case "sqlite":
       return sqliteStructure(connection.host, table);
@@ -152,7 +197,7 @@ export async function tableStructure(
 }
 
 /** Bağlantıyı sınar; hata mesajı kullanıcıya olduğu gibi gösterilir. */
-export async function testConnection(
+export async function localTestConnection(
   connection: ConnectionSecrets,
 ): Promise<{ ok: boolean; message: string }> {
   try {
@@ -169,7 +214,7 @@ export async function testConnection(
     const tables = await listTables(connection);
     return {
       ok: true,
-      message: `Bağlantı başarılı — ${tables.length} tablo/anahtar alanı görüldü.`,
+      message: serverT("dbadmin.testOk", { count: tables.length }),
     };
   } catch (error) {
     return { ok: false, message: describe(error) };
@@ -183,7 +228,7 @@ export async function testConnection(
  * (listTables/structure çıktısı), ama yine de tırnaklanıyor: adında boşluk ya
  * da ayrılmış sözcük geçen bir tablo aksi halde sözdizimi hatası verirdi.
  */
-export async function readTable(
+export async function localReadTable(
   connection: ConnectionSecrets,
   schema: string,
   table: string,
@@ -216,13 +261,62 @@ export async function readTable(
 function describe(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   if (message.includes("ECONNREFUSED")) {
-    return "Bağlantı reddedildi — sunucu çalışmıyor ya da port yanlış.";
+    return serverT("dbadmin.refused");
   }
   if (message.includes("ETIMEDOUT") || message.includes("timeout")) {
-    return "Bağlantı zaman aşımına uğradı.";
+    return serverT("dbadmin.timeout");
   }
   if (message.includes("ENOTFOUND") || message.includes("EAI_AGAIN")) {
-    return "Sunucu adresi çözümlenemedi.";
+    return serverT("dbadmin.notFound");
   }
   return message.slice(0, 600);
+}
+
+// --- Çoklu sunucu -------------------------------------------------------------
+//
+// Veritabanına SEÇİLİ SUNUCUDAN bağlanılır: uzak sunucudaki bir container adı
+// (`postgres`) merkezden çözülmez, SQLite dosyası da o sunucunun diskinde.
+// Uzak sunucuda iş, bağlantı bilgisiyle birlikte ajana yaptırılır; koruma
+// (salt-okunur kontrolü, limit, zaman aşımı) ajanda aynı kodla uygulanır.
+
+export function runQuery(
+  connection: ConnectionSecrets,
+  sql: string,
+  options: RunOptions = {},
+): Promise<RunOutcome> {
+  if (viaExec(connection)) return localRunQuery(connection, sql, options);
+  return onHost("db.query", [connection, sql, options], () => localRunQuery(connection, sql, options));
+}
+
+export function listTables(connection: ConnectionSecrets): Promise<DbTable[]> {
+  if (viaExec(connection)) return execListTables(connection);
+  return onHost("db.tables", [connection], () => localListTables(connection));
+}
+
+export function tableStructure(
+  connection: ConnectionSecrets,
+  schema: string,
+  table: string,
+): Promise<DbStructure> {
+  if (viaExec(connection)) return localTableStructure(connection, schema, table);
+  return onHost("db.structure", [connection, schema, table], () =>
+    localTableStructure(connection, schema, table),
+  );
+}
+
+export function testConnection(connection: ConnectionSecrets): Promise<{ ok: boolean; message: string }> {
+  if (viaExec(connection)) return localTestConnection(connection);
+  return onHost("db.test", [connection], () => localTestConnection(connection));
+}
+
+export function readTable(
+  connection: ConnectionSecrets,
+  schema: string,
+  table: string,
+  options: Parameters<typeof localReadTable>[3],
+): ReturnType<typeof localReadTable> {
+  if (viaExec(connection)) return localReadTable(connection, schema, table, options);
+  return onHost("db.read", [connection, schema, table, options], () =>
+    localReadTable(connection, schema, table, options),
+  );
 }

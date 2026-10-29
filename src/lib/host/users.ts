@@ -1,9 +1,11 @@
 import "server-only";
+import { serverT } from "@/lib/i18n/runtime";
 
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { hostRoot } from "@/lib/files/paths";
+import { onHost } from "@/lib/hosts/on-host";
 
 /**
  * Host'un kullanıcı ve grup listesi (M3.45).
@@ -102,7 +104,13 @@ function parseGroup(text: string): HostGroup[] {
   return groups.sort((a, b) => a.gid - b.gid);
 }
 
-export async function hostAccounts(): Promise<HostAccounts> {
+/** Seçili sunucunun hesapları; uzak sunucuda ajan okur. */
+export function hostAccounts(): Promise<HostAccounts> {
+  return onHost("host.accounts", [], localHostAccounts);
+}
+
+/** Bu makinenin hesapları (ajan da bunu çağırır). */
+export async function localHostAccounts(): Promise<HostAccounts> {
   const root = hostRoot();
 
   try {
@@ -116,9 +124,7 @@ export async function hostAccounts(): Promise<HostAccounts> {
     return {
       users: [],
       groups: [],
-      error:
-        `Host kullanıcı listesi okunamadı (${root}/etc/passwd). Host kökü panel ` +
-        "container'ına bağlı değilse bu beklenen bir durum; değeri elle girebilirsin.",
+      error: serverT("hostUsers.unreadable", { path: `${root}/etc/passwd` }),
     };
   }
 }

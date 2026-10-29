@@ -1,15 +1,18 @@
 import "server-only";
 
+import { backupOverview } from "@/lib/backup/overview";
+import type { SystemCategory } from "@/lib/backup/types";
 import { backupStatus } from "@/lib/backup/watch";
 import { getDb } from "@/lib/db/client";
+import { currentHostId, LOCAL_HOST_ID } from "@/lib/hosts/context";
 import { detectRestartLoops } from "@/lib/docker/collect";
 import { formatBytes } from "@/lib/metrics/catalog";
 import { formatPct as formatPctLocale } from "@/lib/i18n/format";
-import { currentLocale, serverT } from "@/lib/i18n/runtime";
+import { currentDictionary, serverT } from "@/lib/i18n/runtime";
 
 /** Alarm metinleri o anki arayüz dilinde yazılır. */
 const formatPct = (value: number, digits = 1) =>
-  formatPctLocale(value, currentLocale(), digits);
+  formatPctLocale(value, currentDictionary(), digits);
 import { latestSnapshot } from "@/lib/metrics/collect";
 import { diskForecasts, isActionable } from "@/lib/metrics/forecast";
 import { listMonitors } from "@/lib/monitors/store";
@@ -65,9 +68,9 @@ function averageOf(metric: string, label: string, seconds: number): number | nul
   const row = getDb()
     .prepare(
       `SELECT AVG(value) AS avg, COUNT(*) AS n FROM metrics_raw
-       WHERE metric = ? AND label = ? AND ts >= unixepoch() - ?`,
+       WHERE host_id = ? AND metric = ? AND label = ? AND ts >= unixepoch() - ?`,
     )
-    .get(metric, label, seconds) as { avg: number | null; n: number };
+    .get(currentHostId(), metric, label, seconds) as { avg: number | null; n: number };
 
   return row.n > 0 ? row.avg : null;
 }
@@ -154,7 +157,7 @@ function metricConditions(): Condition[] {
 }
 
 function monitorConditions(): Condition[] {
-  return listMonitors()
+  return listMonitors({ hostId: currentHostId() })
     .filter((monitor) => monitor.enabled && monitor.status !== "bilinmiyor")
     .map((monitor) => ({
       key: `monitor:${monitor.id}`,
@@ -449,8 +452,35 @@ async function osUpdateConditions(): Promise<Condition[]> {
   return conditions;
 }
 
-/** Yedek eskimesi — yedekleme sisteminin en sinsi arızası sessizce durmasıdır. */
+/**
+ * Yedek eskimesi — yedekleme sisteminin en sinsi arızası sessizce durmasıdır.
+ *
+ * İki kaynak: üç yedek sisteminin her biri (zamanlamasının 2 katı boyunca
+ * başarılı yedek yoksa) ve isteğe bağlı panel dışı yedek klasörü.
+ */
 async function backupConditions(): Promise<Condition[]> {
+  const conditions: Condition[] = [];
+  for (const system of backupOverview().systems) {
+    if (!system.configured || !system.enabled || !system.scheduleCron) continue;
+    const name = serverT(`backup.category.${system.category as SystemCategory}`);
+    conditions.push({
+      key: `backup:gecikme:${system.category}`,
+      source: "system",
+      severity: system.overdue ? "critical" : "ok",
+      title: system.overdue
+        ? serverT("alerts.backup.systemOverdueTitle", { name })
+        : serverT("alerts.backup.systemFreshTitle", { name }),
+      detail: system.lastSuccessAt
+        ? serverT("alerts.backup.systemDetail", {
+            hours: Math.floor((Date.now() / 1000 - system.lastSuccessAt) / 3600),
+          })
+        : serverT("alerts.backup.systemNever"),
+    });
+  }
+  return [...conditions, ...(await folderConditions())];
+}
+
+async function folderConditions(): Promise<Condition[]> {
   const status = await backupStatus();
   if (!status.watching) return [];
 
@@ -516,21 +546,39 @@ function imageUpdateConditions(): Condition[] {
   ];
 }
 
+/**
+ * Etkin sunucunun (`currentHostId()`) koşulları. Alarm işi her sunucu için
+ * ayrı çağırır.
+ *
+ * Uzak sunucuda bir kaynağın hatası (ajan o özelliği desteklemiyor, bir an
+ * erişilemedi) diğer koşulları düşürmesin diye kaynaklar tek tek korunur;
+ * yerel sunucuda davranış eskisi gibi — hata işin kendisini başarısız yapar.
+ */
 export async function evaluateConditionsAsync(): Promise<Condition[]> {
-  const report = await getHardwareProvider().report();
+  const remote = currentHostId() !== LOCAL_HOST_ID;
+  const guarded = async <T,>(fallback: T, run: () => T | Promise<T>): Promise<T> => {
+    if (!remote) return run();
+    try {
+      return await run();
+    } catch {
+      return fallback;
+    }
+  };
+
+  const report = await guarded<HardwareReport | null>(null, () => getHardwareProvider().report());
   const [osConditions, backupConds] = await Promise.all([
-    osUpdateConditions(),
-    backupConditions(),
+    guarded([], osUpdateConditions),
+    guarded([], backupConditions),
   ]);
 
   return [
     ...monitorConditions(),
-    ...metricConditions(),
-    ...hardwareConditions(report),
-    ...capacityConditions(),
+    ...(await guarded([], metricConditions)),
+    ...(report ? hardwareConditions(report) : []),
+    ...(await guarded([], capacityConditions)),
     ...osConditions,
     ...backupConds,
-    ...imageUpdateConditions(),
-    ...dockerConditions(),
+    ...(await guarded([], imageUpdateConditions)),
+    ...(await guarded([], dockerConditions)),
   ];
 }

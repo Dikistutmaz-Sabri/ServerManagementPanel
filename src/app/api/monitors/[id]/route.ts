@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { audit } from "@/lib/auth/audit";
 import {
   deleteMonitor,
@@ -13,18 +14,19 @@ export const dynamic = "force-dynamic";
 type Context = { params: Promise<{ id: string }> };
 
 export async function PATCH(request: Request, { params }: Context) {
-  const guard = await guardApi(request, "monitors.manage");
+  const guard = await guardHostApi(request, "monitors.manage", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const id = Number((await params).id);
   const existing = getMonitor(id);
-  if (!existing) return Response.json({ error: "monitör bulunamadı" }, { status: 404 });
+  if (!existing) return Response.json({ error: serverT("api.notFound.monitor") }, { status: 404 });
 
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ error: "geçersiz istek" }, { status: 400 });
+    return Response.json({ error: serverT("api.invalidRequest") }, { status: 400 });
   }
 
   const parsed = parseMonitorInput(body);
@@ -41,16 +43,17 @@ export async function PATCH(request: Request, { params }: Context) {
     result: "ok",
   });
 
-  return Response.json({ ok: true, monitors: monitorViews() });
+  return Response.json({ ok: true, monitors: monitorViews(60, { hostId: guard.hostId }) });
 }
 
 export async function DELETE(request: Request, { params }: Context) {
-  const guard = await guardApi(request, "monitors.manage");
+  const guard = await guardHostApi(request, "monitors.manage", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const id = Number((await params).id);
   const existing = getMonitor(id);
-  if (!existing) return Response.json({ error: "monitör bulunamadı" }, { status: 404 });
+  if (!existing) return Response.json({ error: serverT("api.notFound.monitor") }, { status: 404 });
 
   deleteMonitor(id);
 
@@ -63,5 +66,5 @@ export async function DELETE(request: Request, { params }: Context) {
     result: "ok",
   });
 
-  return Response.json({ ok: true, monitors: monitorViews() });
+  return Response.json({ ok: true, monitors: monitorViews(60, { hostId: guard.hostId }) });
 }

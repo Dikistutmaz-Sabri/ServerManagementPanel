@@ -1,5 +1,6 @@
-import http from "node:http";
+import { serverT } from "@/lib/i18n/runtime";
 import { randomBytes } from "node:crypto";
+import { dockerTransport, type DockerStreamReply } from "@/lib/docker/transport";
 import type {
   ContainerDetail,
   ContainerPort,
@@ -16,57 +17,43 @@ import type {
   PruneResult,
   PruneScope,
   RestartPolicy,
+  ThrowawaySpec,
 } from "./types";
 
 /**
- * Docker Engine API'sine Unix soketi üzerinden erişim.
+ * Docker Engine API'sinin panel tarafı: istek kurma + yanıtı şekillendirme.
+ * İsteklerin nereye gittiği taşımanın işi (`docker/transport.ts`): yerelde
+ * Unix soketi, uzak sunucuda ajanın `docker.api` tüneli (kararlar.md K2).
  *
  * M1.2 için yalnızca `inspect` gerekiyor (container tipi monitör). M1.6 bu
  * sağlayıcıyı listeleme, istatistik ve aksiyonlarla genişletecek — arayüz
  * şimdiden `providers/types.ts` içinde tanımlı ki o zaman yeni bir katman
  * uydurmak gerekmesin.
- *
- * `fetch` kullanılmıyor: Unix soketine bağlanmak için dispatcher gerekiyor ve
- * bu, ek bağımlılık (undici) demek. `node:http` soketi doğrudan destekliyor.
  */
-
-const SOCKET_PATH = process.env.DOCKER_SOCKET ?? "/var/run/docker.sock";
 
 type DockerResponse = { status: number; body: string };
 
-function request(
+/*
+  Soket yolu burada YOK (kararlar.md K2): istekler geçerli taşımaya gider
+  (`docker/transport.ts`) — yerelde docker.sock, uzak sunucuda ajanın
+  `docker.api` tüneli. Aşağıdaki yardımcıların imzaları eskisiyle aynı.
+*/
+
+async function request(
   path: string,
   timeoutMs = 5000,
   method: "GET" | "POST" | "DELETE" = "GET",
   jsonBody?: unknown,
 ): Promise<DockerResponse> {
-  return new Promise((resolve, reject) => {
-    const payload = jsonBody === undefined ? null : JSON.stringify(jsonBody);
-    const req = http.request(
-      {
-        socketPath: SOCKET_PATH,
-        path,
-        method,
-        timeout: timeoutMs,
-        headers: payload
-          ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }
-          : undefined,
-      },
-      (res) => {
-        let body = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          body += chunk;
-        });
-        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
-      },
-    );
-
-    req.on("timeout", () => req.destroy(new Error("Docker soketi zaman aşımına uğradı")));
-    req.on("error", reject);
-    if (payload) req.write(payload);
-    req.end();
+  const reply = await dockerTransport().request({
+    method,
+    path,
+    timeoutMs,
+    ...(jsonBody === undefined
+      ? {}
+      : { headers: { "content-type": "application/json" }, body: JSON.stringify(jsonBody) }),
   });
+  return { status: reply.status, body: reply.body.toString("utf8") };
 }
 
 /** Docker'ın hata gövdesi `{"message": "..."}` biçiminde gelir. */
@@ -157,13 +144,13 @@ export const liveDockerProvider: DockerProvider = {
 
     // 304 = zaten istenen durumda (başlatılmış container'ı başlatmak gibi).
     if (response.status === 204 || response.status === 304) return;
-    if (response.status === 404) throw new Error("container bulunamadı");
+    if (response.status === 404) throw new Error(serverT("dockerUpdate.notFound"));
     throw new Error(`Docker API ${response.status}: ${response.body.slice(0, 200)}`);
   },
 
   async *logs(id, options): AsyncGenerator<LogLine> {
     const state = await this.inspect(id);
-    if (!state) throw new Error("container bulunamadı");
+    if (!state) throw new Error(serverT("dockerUpdate.notFound"));
 
     const params = new URLSearchParams({
       stdout: "1",
@@ -176,23 +163,14 @@ export const liveDockerProvider: DockerProvider = {
     // almasın diye imleç bir saniye ileriden veriliyor (bkz. logs/collect.ts).
     if (options.since !== undefined) params.set("since", String(options.since));
 
-    const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
-      const req = http.request(
-        {
-          socketPath: SOCKET_PATH,
-          path: `/containers/${encodeURIComponent(id)}/logs?${params}`,
-          method: "GET",
-        },
-        resolve,
-      );
-      req.on("error", reject);
-      options.signal.addEventListener("abort", () => req.destroy(), { once: true });
-      req.end();
+    const response = await dockerTransport().stream({
+      path: `/containers/${encodeURIComponent(id)}/logs?${params}`,
+      signal: options.signal,
     });
 
-    if (response.statusCode !== 200) {
-      response.resume();
-      throw new Error(`Docker API ${response.statusCode}`);
+    if (response.status !== 200) {
+      response.close();
+      throw new Error(`Docker API ${response.status}`);
     }
 
     /*
@@ -206,7 +184,7 @@ export const liveDockerProvider: DockerProvider = {
     let buffer = Buffer.alloc(0);
     let text = "";
 
-    for await (const chunk of response) {
+    for await (const chunk of response.body) {
       if (options.signal.aborted) break;
 
       if (tty) {
@@ -412,23 +390,16 @@ export const liveDockerProvider: DockerProvider = {
     // ilerlemeyi satır satır JSON olarak akıtır. Yanıtı toptan beklemek,
     // hem zaman aşımına yakalanmak hem de kullanıcıya "dondu mu?" dedirtmek
     // demekti.
-    const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
-      const req = http.request(
-        { socketPath: SOCKET_PATH, path, method: "POST", timeout: 0 },
-        resolve,
-      );
-      req.on("error", reject);
-      req.end();
-    });
+    const response = await dockerTransport().stream({ method: "POST", path, timeoutMs: 0 });
 
-    if (response.statusCode !== 200) {
+    if (response.status !== 200) {
       let body = "";
-      for await (const chunk of response) body += chunk;
-      throw dockerError({ status: response.statusCode ?? 0, body });
+      for await (const chunk of response.body) body += chunk.toString();
+      throw dockerError({ status: response.status, body });
     }
 
     let buffer = "";
-    for await (const chunk of response) {
+    for await (const chunk of response.body) {
       buffer += chunk.toString();
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
@@ -492,12 +463,19 @@ export const liveDockerProvider: DockerProvider = {
     if (response.status !== 200) throw dockerError(response);
   },
 
-  async runOnce(nameOrId: string, command: string[]) {
+  async runOnce(nameOrId: string, command: string[], options = {}) {
     const created = await request(
       `/containers/${encodeURIComponent(nameOrId)}/exec`,
       10_000,
       "POST",
-      { AttachStdout: true, AttachStderr: true, Tty: false, Cmd: command },
+      {
+        AttachStdout: true,
+        AttachStderr: true,
+        Tty: false,
+        Cmd: command,
+        ...(options.env?.length ? { Env: options.env } : {}),
+        ...(options.user ? { User: options.user } : {}),
+      },
     );
     if (created.status !== 201) throw dockerError(created);
 
@@ -506,7 +484,7 @@ export const liveDockerProvider: DockerProvider = {
     // `Detach: false` + `Tty: false` → yanıt gövdesi ÇERÇEVELİ akış. Metin
     // olarak okunamaz: çerçeve başlığındaki uzunluk alanı geçerli UTF-8
     // olmayabilir ve decode edilirken bozulur. Bu yüzden ham bayt isteniyor.
-    const started = await requestBinary(`/exec/${execId}/start`, 30_000, {
+    const started = await requestBinary(`/exec/${execId}/start`, options.timeoutMs ?? 30_000, {
       Detach: false,
       Tty: false,
     });
@@ -517,7 +495,7 @@ export const liveDockerProvider: DockerProvider = {
         ? ((JSON.parse(inspected.body) as { ExitCode: number | null }).ExitCode ?? -1)
         : -1;
 
-    return { exitCode, output: stripFrames(started) };
+    return { exitCode, ...splitFrames(started) };
   },
 
   // --- M3.23 ---
@@ -688,66 +666,11 @@ export const liveDockerProvider: DockerProvider = {
   // --- M3.4 ---
 
   async runThrowaway(spec): Promise<ExecResult> {
-    const name = `${spec.namePrefix}-${randomBytes(4).toString("hex")}`;
     let containerId: string | null = null;
 
-    const payload = {
-      Image: spec.image,
-      Cmd: spec.cmd,
-      Env: Object.entries(spec.env).map(([key, value]) => `${key}=${value}`),
-      Tty: false,
-      ...(spec.user ? { User: spec.user } : {}),
-      HostConfig: {
-        Binds: spec.binds,
-        // AutoRemove kapalı: container kendini silerse çıkış kodunu ve
-        // loglarını okuyamayız — hata durumunda tam olarak ihtiyaç duyulan
-        // iki şey bunlar. Silme işini finally bloğu üstleniyor.
-        AutoRemove: false,
-        NetworkMode: spec.networkMode ?? "bridge",
-        ...(spec.pidMode ? { PidMode: spec.pidMode } : {}),
-        ...(spec.capAdd?.length ? { CapAdd: spec.capAdd } : {}),
-        ...(spec.securityOpt?.length ? { SecurityOpt: spec.securityOpt } : {}),
-      },
-    };
-
-    const createPath = `/containers/create?name=${encodeURIComponent(name)}`;
-
     try {
-      let created = await request(createPath, 30_000, "POST", payload);
-
-      /*
-        İmaj yerelde yoksa Docker 404 döner. Kullanıcıya "önce indir" demek
-        yanlış olurdu: bu imajlar panelin kendi araçları (restic, trivy,
-        alpine) ve kullanıcının onları yönetmesi beklenmiyor. Bir kez indirilip
-        yeniden deneniyor.
-      */
-      if (created.status === 404) {
-        try {
-          // İlerleme satırları tüketiliyor; akış bitince indirme tamam.
-          const progress = this.pullImage(spec.image);
-          while (!(await progress.next()).done) {
-            /* ilerleme yok sayılıyor */
-          }
-        } catch (error) {
-          throw new Error(
-            `İmaj indirilemedi: ${spec.image} — ${error instanceof Error ? error.message : "?"}`,
-          );
-        }
-        created = await request(createPath, 30_000, "POST", payload);
-      }
-
-      if (created.status === 404) {
-        throw new Error(`İmaj bulunamadı ve indirilemedi: ${spec.image}`);
-      }
-      if (created.status !== 201) throw dockerError(created);
-      containerId = (JSON.parse(created.body) as { Id: string }).Id;
-
-      const started = await request(
-        `/containers/${containerId}/start`,
-        30_000,
-        "POST",
-      );
-      if (started.status !== 204 && started.status !== 304) throw dockerError(started);
+      containerId = await createThrowaway(spec, (reference) => this.pullImage(reference));
+      await startThrowaway(containerId);
 
       const waited = await request(
         `/containers/${containerId}/wait`,
@@ -769,48 +692,183 @@ export const liveDockerProvider: DockerProvider = {
       const streams = splitFrames(logs);
       return { exitCode, ...streams };
     } finally {
+      if (containerId) await removeThrowaway(containerId);
+    }
+  },
+
+  async *runThrowawayStream(spec, signal) {
+    let containerId: string | null = null;
+    let cancelled = false;
+    let timedOut = false;
+
+    // SIGTERM + 15 sn: restic sinyali yakalayıp depo kilidini bırakıyor;
+    // doğrudan kill etmek depoyu kilitli bırakırdı.
+    const stop = () => {
       if (containerId) {
-        // Silme başarısız olsa da asıl sonucu bastırmamalı: yedekleme bitti mi
-        // sorusunun cevabı, geride kalan bir container'dan daha önemli.
-        try {
-          await request(`/containers/${containerId}?force=1&v=1`, 30_000, "DELETE");
-        } catch (error) {
-          console.error(`[docker] geçici container silinemedi (${name}):`, error);
-        }
+        request(`/containers/${containerId}/stop?t=15`, 30_000, "POST").catch(() => undefined);
       }
+    };
+    const onAbort = () => {
+      cancelled = true;
+      stop();
+    };
+
+    try {
+      containerId = await createThrowaway(spec, (reference) => this.pullImage(reference));
+      if (signal.aborted) {
+        yield { type: "exit", exitCode: -1, cancelled: true, timedOut: false };
+        return;
+      }
+      await startThrowaway(containerId);
+
+      signal.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        stop();
+      }, spec.timeoutMs);
+
+      try {
+        const response = await openStream(
+          `/containers/${containerId}/logs?stdout=1&stderr=1&follow=1`,
+        );
+        if (response.status !== 200) {
+          response.close();
+          throw new Error(`Docker API ${response.status}`);
+        }
+
+        // Tty kapalı → çerçeveli akış. Bir satır iki çerçeveye bölünebilir;
+        // her akışın yarım kalan satırı ayrı tutuluyor.
+        const carry = { stdout: "", stderr: "" };
+        let buffer = Buffer.alloc(0);
+        for await (const chunk of response.body) {
+          buffer = Buffer.concat([buffer, chunk]);
+          while (buffer.length >= 8) {
+            const size = buffer.readUInt32BE(4);
+            if (buffer.length < 8 + size) break;
+            const stream = buffer[0] === 2 ? "stderr" : "stdout";
+            carry[stream] += buffer.subarray(8, 8 + size).toString("utf8");
+            buffer = buffer.subarray(8 + size);
+
+            const lines = carry[stream].split("\n");
+            carry[stream] = lines.pop() ?? "";
+            for (const line of lines) {
+              if (line.length > 0) yield { type: "line", stream, text: line };
+            }
+          }
+        }
+        for (const stream of ["stdout", "stderr"] as const) {
+          if (carry[stream].length > 0) yield { type: "line", stream, text: carry[stream] };
+        }
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+      }
+
+      const waited = await request(`/containers/${containerId}/wait`, 60_000, "POST");
+      const exitCode =
+        waited.status === 200
+          ? Number((JSON.parse(waited.body) as { StatusCode: number }).StatusCode)
+          : -1;
+      yield { type: "exit", exitCode, cancelled, timedOut };
+    } finally {
+      if (containerId) await removeThrowaway(containerId);
     }
   },
 };
 
-/** Ham bayt döndüren istek — çerçeveli exec çıktısı için (M2.8). */
-function requestBinary(path: string, timeoutMs: number, jsonBody: unknown): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const payload = JSON.stringify(jsonBody);
-    const req = http.request(
-      {
-        socketPath: SOCKET_PATH,
-        path,
-        method: "POST",
-        timeout: timeoutMs,
-        headers: {
-          "content-type": "application/json",
-          "content-length": Buffer.byteLength(payload),
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => resolve(Buffer.concat(chunks)));
-      },
-    );
-    req.on("timeout", () => req.destroy(new Error("Docker soketi zaman aşımına uğradı")));
-    req.on("error", reject);
-    req.write(payload);
-    req.end();
-  });
+/**
+ * Geçici container'ı yaratır (M3.4). İmaj yerelde yoksa Docker 404 döner;
+ * kullanıcıya "önce indir" demek yanlış olurdu: bu imajlar panelin kendi
+ * araçları (restic, trivy, alpine) ve kullanıcının onları yönetmesi
+ * beklenmiyor. Bir kez indirilip yeniden deneniyor.
+ */
+async function createThrowaway(
+  spec: ThrowawaySpec,
+  pull: (reference: string) => AsyncGenerator<string>,
+): Promise<string> {
+  const name = `${spec.namePrefix}-${randomBytes(4).toString("hex")}`;
+  const payload = {
+    Image: spec.image,
+    Cmd: spec.cmd,
+    ...(spec.entrypoint ? { Entrypoint: spec.entrypoint } : {}),
+    Env: Object.entries(spec.env).map(([key, value]) => `${key}=${value}`),
+    Tty: false,
+    ...(spec.user ? { User: spec.user } : {}),
+    HostConfig: {
+      Binds: spec.binds,
+      // AutoRemove kapalı: container kendini silerse çıkış kodunu ve
+      // loglarını okuyamayız — hata durumunda tam olarak ihtiyaç duyulan
+      // iki şey bunlar. Silme işini çağıranın finally bloğu üstleniyor.
+      AutoRemove: false,
+      NetworkMode: spec.networkMode ?? "bridge",
+      ...(spec.pidMode ? { PidMode: spec.pidMode } : {}),
+      ...(spec.capAdd?.length ? { CapAdd: spec.capAdd } : {}),
+      ...(spec.securityOpt?.length ? { SecurityOpt: spec.securityOpt } : {}),
+    },
+  };
+
+  const createPath = `/containers/create?name=${encodeURIComponent(name)}`;
+  let created = await request(createPath, 30_000, "POST", payload);
+
+  if (created.status === 404) {
+    try {
+      // İlerleme satırları tüketiliyor; akış bitince indirme tamam.
+      const progress = pull(spec.image);
+      while (!(await progress.next()).done) {
+        /* ilerleme yok sayılıyor */
+      }
+    } catch (error) {
+      throw new Error(
+        serverT("dockerLive.pullFailed", {
+          image: spec.image,
+          error: error instanceof Error ? error.message : "?",
+        }),
+      );
+    }
+    created = await request(createPath, 30_000, "POST", payload);
+  }
+
+  if (created.status === 404) {
+    throw new Error(serverT("dockerLive.imageMissing", { image: spec.image }));
+  }
+  if (created.status !== 201) throw dockerError(created);
+  return (JSON.parse(created.body) as { Id: string }).Id;
 }
 
-/** Ham bayt döndüren GET — çerçeveli container log çıktısı için (M3.4). */
+async function startThrowaway(containerId: string): Promise<void> {
+  const started = await request(`/containers/${containerId}/start`, 30_000, "POST");
+  if (started.status !== 204 && started.status !== 304) throw dockerError(started);
+}
+
+/**
+ * Silme başarısız olsa da asıl sonucu bastırmamalı: yedekleme bitti mi
+ * sorusunun cevabı, geride kalan bir container'dan daha önemli.
+ */
+async function removeThrowaway(containerId: string): Promise<void> {
+  try {
+    await request(`/containers/${containerId}?force=1&v=1`, 30_000, "DELETE");
+  } catch (error) {
+    console.error(`[docker] geçici container silinemedi (${containerId.slice(0, 12)}):`, error);
+  }
+}
+
+/** Süresiz GET akışı (follow) — zaman aşımı çağıranın sorumluluğunda. */
+function openStream(path: string): Promise<DockerStreamReply> {
+  return dockerTransport().stream({ path, timeoutMs: 0 });
+}
+
+/** Ham bayt döndüren istek — çerçeveli exec çıktısı için (M2.8). */
+async function requestBinary(path: string, timeoutMs: number, jsonBody: unknown): Promise<Buffer> {
+  const reply = await dockerTransport().request({
+    method: "POST",
+    path,
+    timeoutMs,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(jsonBody),
+  });
+  return reply.body;
+}
+
 /**
  * Ham gövde + durum kodu (M3.23).
  *
@@ -819,69 +877,35 @@ function requestBinary(path: string, timeoutMs: number, jsonBody: unknown): Prom
  * "arşiv boş" gibi yanıltıcı bir sonuç üretir. Ayrıca istek gövdesi
  * gönderilebiliyor — PUT ile arşiv yüklemek için gerekli.
  */
-function requestRawStatus(
+async function requestRawStatus(
   path: string,
   timeoutMs: number,
   method: "GET" | "PUT",
   payload?: Buffer,
 ): Promise<{ status: number; body: Buffer }> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        socketPath: SOCKET_PATH,
-        path,
-        method,
-        timeout: timeoutMs,
-        headers: payload
-          ? { "content-type": "application/x-tar", "content-length": payload.length }
-          : undefined,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () =>
-          resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }),
-        );
-      },
-    );
-    req.on("timeout", () => req.destroy(new Error("Docker soketi zaman aşımına uğradı")));
-    req.on("error", reject);
-    if (payload) req.write(payload);
-    req.end();
+  const reply = await dockerTransport().request({
+    method,
+    path,
+    timeoutMs,
+    ...(payload ? { headers: { "content-type": "application/x-tar" }, body: payload } : {}),
   });
+  return { status: reply.status, body: reply.body };
 }
 
-function requestRawGet(path: string, timeoutMs: number): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      { socketPath: SOCKET_PATH, path, method: "GET", timeout: timeoutMs },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => resolve(Buffer.concat(chunks)));
-      },
-    );
-    req.on("timeout", () => req.destroy(new Error("Docker soketi zaman aşımına uğradı")));
-    req.on("error", reject);
-    req.end();
-  });
+/** Ham bayt döndüren GET — çerçeveli container log çıktısı için (M3.4). */
+async function requestRawGet(path: string, timeoutMs: number): Promise<Buffer> {
+  return (await dockerTransport().request({ path, timeoutMs })).body;
 }
 
 /**
  * Docker'ın çoklama (multiplexing) çerçevelerini söker.
  *
  * TTY'siz exec çıktısında her parça 8 baytlık bir başlıkla gelir:
- * [akış türü][0][0][0][uzunluk: 4 bayt big-endian]. stdout ve stderr aynı
- * dizede birleştiriliyor — bir hata mesajının hangisinden geldiği kullanıcıyı
+ * [akış türü][0][0][0][uzunluk: 4 bayt big-endian]. `output` ikisini
+ * birleştiriyor — bir hata mesajının hangisinden geldiği kullanıcıyı
  * ilgilendirmiyor, mesajın kendisi ilgilendiriyor.
- */
-function stripFrames(raw: Buffer): string {
-  return splitFrames(raw).output;
-}
-
-/**
- * Çerçeveleri sökerken akışları AYRI da tutar.
  *
+ * Akışlar AYRI da tutulur.
  * Çerçeve başlığının ilk baytı akış türü: 1 = stdout, 2 = stderr. JSON üreten
  * araçlarda bu ayrım şart — Trivy günlüğünü stderr'e, sonucu stdout'a yazıyor
  * ve ikisi birleşince çıktı ayrıştırılamıyor (sunucuda yaşandı).

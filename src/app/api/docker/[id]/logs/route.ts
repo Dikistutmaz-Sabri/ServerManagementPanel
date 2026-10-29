@@ -1,4 +1,5 @@
-import { guardApi } from "@/lib/auth/api";
+import { serverT } from "@/lib/i18n/runtime";
+import { enterHost, guardHostApi } from "@/lib/auth/api";
 import { getDockerProvider } from "@/lib/providers";
 import { getNumber } from "@/lib/settings";
 
@@ -9,7 +10,7 @@ export const dynamic = "force-dynamic";
  *
  * SSE seçildi, WebSocket değil: akış tek yönlü (sunucudan tarayıcıya), tarayıcı
  * `EventSource` ile kopan bağlantıyı kendiliğinden yeniden kuruyor ve normal
- * HTTP olduğu için Caddy'nin arkasında ek yapılandırma gerekmiyor. WebSocket
+ * HTTP olduğu için bir ters vekilin arkasında ek yapılandırma gerekmiyor. WebSocket
  * yalnızca web terminalde (M1.9) gerekli olacak — orada iki yönlü akış var.
  *
  * İstemci sekmeyi kapattığında `request.signal` iptal olur ve Docker soketine
@@ -17,8 +18,9 @@ export const dynamic = "force-dynamic";
  * bırakırdı.
  */
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const guard = await guardApi(request, "docker.view");
+  const guard = await guardHostApi(request, "docker.view", { agent: true });
   if (!guard.ok) return guard.response;
+  enterHost(guard.hostId);
 
   const id = (await params).id;
   const url = new URL(request.url);
@@ -50,7 +52,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       } catch (error) {
         if (!controllerSignal.aborted) {
           send("hata", {
-            message: error instanceof Error ? error.message : "log akışı kesildi",
+            message: error instanceof Error ? error.message : serverT("api.docker.logStreamLost"),
           });
         }
       } finally {
@@ -68,7 +70,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
-      // Caddy/nginx ara belleklemesi canlı akışı geciktirmesin.
+      // Ters vekil (nginx vb.) ara belleklemesi canlı akışı geciktirmesin.
       "x-accel-buffering": "no",
     },
   });

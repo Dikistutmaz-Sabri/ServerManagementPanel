@@ -1,10 +1,12 @@
 import "server-only";
+import { serverT } from "@/lib/i18n/runtime";
 
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 
 import { elevatedList, isPermissionError } from "@/lib/files/elevated";
 import { forbiddenPath, hostRoot } from "@/lib/files/paths";
+import { onHost } from "@/lib/hosts/on-host";
 
 /**
  * Ayarlardaki dizin seçici için host klasör listesi (M3.45).
@@ -45,12 +47,17 @@ function normalize(raw: string): string {
   return path.posix.normalize(input).replace(/\/+$/, "") || "/";
 }
 
-export async function listHostDirs(rawPath: string): Promise<DirListing> {
+/** Seçili sunucudaki klasörler; uzak sunucuda ajan listeler. */
+export function listHostDirs(rawPath: string): Promise<DirListing> {
+  return onHost("host.listDirs", [rawPath], () => localListHostDirs(rawPath));
+}
+
+export async function localListHostDirs(rawPath: string): Promise<DirListing> {
   const hostPath = normalize(rawPath);
   const parent = hostPath === "/" ? null : path.posix.dirname(hostPath);
 
   if (hostPath.includes("\0") || forbiddenPath(hostPath)) {
-    return { path: hostPath, parent, dirs: [], error: "Bu yola erişilemez." };
+    return { path: hostPath, parent, dirs: [], error: serverT("dirs.forbidden") };
   }
 
   const containerPath = path.posix.join(hostRoot(), hostPath);
@@ -67,10 +74,10 @@ export async function listHostDirs(rawPath: string): Promise<DirListing> {
         parent,
         dirs: [],
         error: message.includes("ENOENT")
-          ? "Klasör bulunamadı."
+          ? serverT("dirs.notFound")
           : message.includes("ENOTDIR")
-            ? "Bu bir klasör değil."
-            : "Klasör okunamadı.",
+            ? serverT("dirs.notDir")
+            : serverT("dirs.unreadable"),
       };
     }
 
@@ -94,7 +101,11 @@ export async function listHostDirs(rawPath: string): Promise<DirListing> {
 }
 
 /** Yolun gerçekten var olan bir klasör olup olmadığı — seçim onayı için. */
-export async function hostDirExists(rawPath: string): Promise<boolean> {
+export function hostDirExists(rawPath: string): Promise<boolean> {
+  return onHost("host.dirExists", [rawPath], () => localHostDirExists(rawPath));
+}
+
+export async function localHostDirExists(rawPath: string): Promise<boolean> {
   const hostPath = normalize(rawPath);
   if (forbiddenPath(hostPath)) return false;
 
