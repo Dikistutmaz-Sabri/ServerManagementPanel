@@ -13,8 +13,17 @@
 #   sudo install -m 700 scripts/hardware.sh /usr/local/bin/panel-hardware.sh
 #   mkdir -p reports
 #   sudo tee /etc/cron.d/panel-hardware <<EOF
+#   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 #   */30 * * * * root PANEL_REPORTS_DIR=$PWD/reports /usr/local/bin/panel-hardware.sh
 #   EOF
+#
+# ⚠️ İki tuzak — ikisi de sunucuda yaşandı ve rapor haftalarca panele ulaşmadı:
+#    - `$PWD` dosyaya YAZILIRKEN genişlemeli (EOF tırnaksız olmalı). cron.d
+#      satırında `$PWD` kalırsa cron onu /root olarak çözer ve rapor panelin
+#      okumadığı /root/reports'a gider. Kurulumdan sonra dosyada tam yol
+#      göründüğünü `cat /etc/cron.d/panel-hardware` ile doğrulayın.
+#    - cron'un varsayılan PATH'inde /usr/sbin YOK; smartctl orada. PATH satırı
+#      olmadan script "smartctl bulunamadı" der ve disk listesi boş kalır.
 #
 # Panel bu dizini `./reports:/app/reports:ro` olarak bağlar — SALT OKUNUR.
 #

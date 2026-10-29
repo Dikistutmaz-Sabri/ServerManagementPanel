@@ -146,6 +146,8 @@ services:
       # başlatmada yeni sertifika üretilir.
       - caddy-data:/data
       - caddy-config:/config
+      - /run/panel-helper:/run/panel-helper
+
     environment:
       TZ: ${TZ:-Europe/Istanbul}
       # Panelin dinleyeceği adresler. Varsayılan `:80` bir yakalayıcı: hangi
