@@ -1,6 +1,7 @@
 import "server-only";
 
 import { backupOverview } from "@/lib/backup/overview";
+import { offsiteReport } from "@/lib/backup/offsite";
 import type { SystemCategory } from "@/lib/backup/types";
 import { backupStatus } from "@/lib/backup/watch";
 import { getDb } from "@/lib/db/client";
@@ -477,7 +478,49 @@ async function backupConditions(): Promise<Condition[]> {
         : serverT("alerts.backup.systemNever"),
     });
   }
-  return [...conditions, ...(await folderConditions())];
+  return [...conditions, ...(await folderConditions()), ...(await offsiteConditions())];
+}
+
+/**
+ * Panel dışı yedekler (sunucu betikleri: ZFS → Drive, SD imajı, DB dökümü).
+ * Rapor yoksa sessiz; varsa iş başına gecikme/başarısızlık ve raporun kendisi
+ * eskidiyse (betik ya da timer durmuş) uyarı.
+ */
+async function offsiteConditions(): Promise<Condition[]> {
+  const report = await offsiteReport();
+  if (!report.available) return [];
+
+  const conditions: Condition[] = [
+    {
+      key: "backup:offsite:rapor",
+      source: "system",
+      severity: report.stale ? "warning" : "ok",
+      title: report.stale ? serverT("alerts.offsite.staleTitle") : serverT("alerts.offsite.freshTitle"),
+      detail: report.stale ? serverT("alerts.offsite.staleDetail") : serverT("alerts.offsite.freshDetail"),
+    },
+  ];
+  // Rapor eskiyse içindeki iş durumları da eski; yanlış "düzeldi" bildirimi üretmesin.
+  if (report.stale) return conditions;
+
+  for (const job of report.jobs) {
+    if (!job.timerEnabled) continue;
+    const name = serverT(`backup.offsite.job.${job.id}`);
+    const bad = job.overdue || job.result === "failed";
+    conditions.push({
+      key: `backup:offsite:${job.id}`,
+      source: "system",
+      severity: bad ? "critical" : "ok",
+      title: job.result === "failed"
+        ? serverT("alerts.offsite.failedTitle", { name })
+        : job.overdue
+          ? serverT("alerts.offsite.overdueTitle", { name })
+          : serverT("alerts.offsite.okTitle", { name }),
+      detail: job.lastSuccessAt
+        ? serverT("alerts.backup.systemDetail", { hours: Math.floor((Date.now() / 1000 - job.lastSuccessAt) / 3600) })
+        : serverT("alerts.backup.systemNever"),
+    });
+  }
+  return conditions;
 }
 
 async function folderConditions(): Promise<Condition[]> {

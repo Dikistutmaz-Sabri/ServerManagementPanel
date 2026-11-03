@@ -3,11 +3,12 @@
 import { useState } from "react";
 import { BarChart3, Boxes, Database, HardDrive, Play, Server, ShieldCheck, Sparkles, TriangleAlert } from "lucide-react";
 
-import type { BackupOverview, SystemStatus } from "@/lib/backup/overview";
+import type { BackupOverview, BackupPageData, SystemStatus } from "@/lib/backup/overview";
 import type { LiveProgress, SystemCategory } from "@/lib/backup/types";
 import { useFormat, useT } from "@/lib/i18n/client";
 import { api, buttonClass, cardClass, formatBytes, primaryButtonClass, smallButtonClass } from "./client";
 import { CustomJobs } from "./CustomJobs";
+import { OffsiteSection } from "./OffsiteSection";
 import { LiveProgressCard, Notice, SectionHeader, StateBadge } from "./parts";
 
 const ICONS: Record<SystemCategory, typeof Boxes> = { docker: Boxes, os: Server, database: Database };
@@ -20,7 +21,7 @@ export function OverviewTab({
   onOpen,
   onChanged,
 }: {
-  overview: BackupOverview;
+  overview: BackupPageData;
   live: LiveProgress[];
   needsSetup: boolean;
   onSetup: () => void;
@@ -101,6 +102,8 @@ export function OverviewTab({
           />
         ))}
       </div>
+
+      <OffsiteSection report={overview.offsite} onChanged={onChanged} />
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Kpi icon={HardDrive} label={t("backup.kpi.stored")} value={formatBytes(stored)} />

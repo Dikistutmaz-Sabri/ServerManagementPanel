@@ -3,7 +3,7 @@
 import { useCallback, useState } from "react";
 import { Boxes, Database, History, LayoutDashboard, MapPin, Server } from "lucide-react";
 
-import type { BackupOverview } from "@/lib/backup/overview";
+import type { BackupPageData } from "@/lib/backup/overview";
 import type { SystemCategory } from "@/lib/backup/types";
 import { useT } from "@/lib/i18n/client";
 import type { MessageKey } from "@/lib/i18n/translate";
@@ -38,7 +38,7 @@ export function BackupPage({
   initial,
   initialTab,
 }: {
-  initial: BackupOverview;
+  initial: BackupPageData;
   initialTab: string;
 }) {
   const t = useT();
@@ -50,7 +50,7 @@ export function BackupPage({
 
   const refresh = useCallback(async () => {
     try {
-      setOverview(await api<BackupOverview>("/api/backup"));
+      setOverview(await api<BackupPageData>("/api/backup"));
       setRevision((value) => value + 1);
     } catch {
       // Geçici hata: bir sonraki olayda yeniden denenir.

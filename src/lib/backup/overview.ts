@@ -3,6 +3,7 @@ import "server-only";
 import { getDb } from "@/lib/db/client";
 import { currentHostId } from "@/lib/hosts/context";
 import { isJobActive, liveRuns } from "./live";
+import { EMPTY_OFFSITE, offsiteReport, type OffsiteReport } from "./offsite";
 import { nextRunAt, overdueAfterSeconds } from "./scheduler";
 import { listJobs } from "./store/jobs";
 import { listRepos } from "./store/repos";
@@ -182,6 +183,15 @@ export function backupOverview(now = new Date()): BackupOverview {
     rate: successRate(since),
     daily,
   };
+}
+
+/** Yedekleme sayfasının verisi: restic özeti + panel dışı (sunucu betiği) yedekler. */
+export type BackupPageData = BackupOverview & { offsite: OffsiteReport };
+
+export async function backupPageData(): Promise<BackupPageData> {
+  // Rapor okunamazsa (ör. ajan bu op'u bilmiyor) sayfa yine açılsın; bölüm gizlenir.
+  const offsite = await offsiteReport().catch(() => EMPTY_OFFSITE);
+  return { ...backupOverview(), offsite };
 }
 
 /** Ana sayfa/bakım için: yapılandırılmış sistemlerden kötü durumda olan var mı? */

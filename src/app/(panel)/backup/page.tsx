@@ -1,7 +1,7 @@
 import { enterHost } from "@/lib/hosts/context";
 import { pageHostId } from "@/lib/hosts/request";
 import { requirePermission } from "@/lib/auth/guard";
-import { backupOverview } from "@/lib/backup/overview";
+import { backupPageData } from "@/lib/backup/overview";
 import { BackupPage } from "@/components/backup/BackupPage";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +14,7 @@ export default async function BackupRoute({ searchParams }: { searchParams: Prom
 
   return (
     <BackupPage
-      initial={backupOverview()}
+      initial={await backupPageData()}
       initialTab={(await searchParams).tab ?? ""}
     />
   );

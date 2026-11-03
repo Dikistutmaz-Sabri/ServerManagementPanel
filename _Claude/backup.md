@@ -1,5 +1,5 @@
 # Yedekleme — /backup
-Son güncelleme: 2026-10-14 · zamanlama panel saat diliminde (`general.timezone`)
+Son güncelleme: 2026-11-03 · panel dışı yedekler: çalıştır/durdur, ilerleme, log; tank snapshot özel işi
 
 ## Ne yapar
 restic tabanlı yedekleme, sekmeli sayfa. Sunucu başına üç "sistem" işi: **Docker** (container volume/bind + compose klasörleri), **İşletim Sistemi** (/etc, /home, /root, cron, /opt, /usr/local, dpkg durumu — disk imajı değil), **Veritabanı** (pg/mysql dökümleri + panel DB). Kullanıcı yol yazmaz: kaynaklar otomatik bulunur, işaretlenir. Ayrıca: konumlar (yerel disk, SMB/NFS, S3/B2/MinIO), geçmiş, snapshot gezinme/karşılaştırma/geri yükleme/indirme, eski v1 işleri "Özel işler" olarak, kurulum sihirbazı, kurtarma kiti, aylık otomatik geri yükleme testi.
@@ -18,6 +18,16 @@ restic tabanlı yedekleme, sekmeli sayfa. Sunucu başına üç "sistem" işi: **
   - `store/{jobs,repos,runs}.ts` — sunucuya bağlı kayıtlar; konum gizli alanları `env_enc` (MASTER_KEY ile şifreli).
 - Tablolar: `backup_repos`, `backup_jobs`, `backup_runs` (`015_backup.ts`, `026`, `033_backup_v2.ts`), `backup_sources` (`033`). Sistem işleri `sys:<kategori>:<sunucu>` adıyla (ad UNIQUE kısıtı yüzünden).
 - Locale: `backup.*`.
+
+## Panel dışı yedekler (yalnız izleme)
+Restic'in yapamadığı işler (ZFS havuzunun `zfs send` kopyası → Drive, SD kart imajı → Drive) ve DB dökümü host'ta systemd timer'larıyla çalışır; panel YÖNETMEZ, Genel bakış'ta "Sunucu betikleriyle alınan yedekler" kartıyla gösterir ve alarm üretir.
+- Rapor: host'ta `/root/backup-scripts/offsite-report.py` → `reports/offsite-backup.json` (her yedek servisinin `ExecStopPost` drop-in'i `panel-report.conf` + saatlik `backup-report.timer`). Biçim: `{reportedAt, jobs:[{id: zfs|sd|db, unit, target, intervalHours, keep, timerEnabled, result, lastStartAt, lastEndAt, nextRunAt, lastSuccessAt, lastFile, lastSize, count, totalSize}], drive:{total,used,free}|null, errors[]}`.
+- "Son başarılı yedek" yedek DOSYASINDAN gelir (Drive/disk), systemd'den değil: açılıştan sonra systemd son sonucu unutur.
+- Kod: `src/lib/backup/offsite-report.ts` (saf: tipler, `parseOffsiteReport`, `isOverdue`; testli), `offsite.ts` (okuma, `onHost("backup.offsiteReport")` — ops.ts'e kayıtlı, Go ajan bilmez → sayfada boş, alarmda `guarded`), `overview.ts` `backupPageData()` (sayfa + `GET /api/backup`), `src/components/backup/OffsiteSection.tsx`, alarm `conditions.ts` `offsiteConditions()` (rapor 3 sa'ten eski → uyarı; iş gecikti/başarısız → kritik). Locale `backup.offsite.*`, `alerts.offsite.*`.
+- Rapor yoksa kart hiç görünmez (bu kurulum her sunucuda yok).
+- **Kontrol** (`POST /api/backup/offsite/[id]` `{action: run|stop}`, `backup.manage`, denetim `backup.offsite.run|stop`): host-helper `service.start|stop`. Birim adı `offsiteUnit()` SABİT listesinden (`offsite-report.ts`, testli; `__proto__`/`constructor` reddi) — istekten asla. Host'ta servisler `Type=exec` (drop-in `panel-control.conf`) → `systemctl start` yedeği beklemez (helper 120 sn sınırı). `backup-zfs` durdurulursa `ExecStopPost=zfs-cleanup.sh` `tank@offsite-*` geçici snapshot'larını siler.
+- Rapor ek alanlar: `progress {bytes,total}` (koşu sırasında; birim cgroup'undaki gzip'in `rchar`'ı / `zfs send -nP` ya da `blockdev`), `log[]` (son 40 journal satırı). `backup-report.timer` 5 dk'da bir `--auto` ile; boştayken rapor 55 dk'dan yeniyse atlar. Betik `flock` ile tek kopya (başlangıç raporu bitişinkinin üzerine yazmasın). Ekran bir iş çalışırken 30 sn'de bir tazeler.
+- **"tank verileri (ZFS snapshot)" özel işi**: kaynak `host_dir /tank/.zfs/snapshot/panel-restic` (→ `/data`), host'ta `panel-snapshot.timer` 02:40 (DB dökümünden sonra) `tank@panel-restic`'i yeniler (meşgulse eskisini korur); iş 02:45. Hariç: `docker-data`, `immich-ml`, `postgresql`, `mysql` (alt veri kümesi; container'da `.zfs` otomatik bağlama döngüsü), `immich/thumbs`, `immich/encoded-video`. DB'ler dökümlerle (`/tank/backups/db`) gelir.
 
 ## Çoklu sunucu
 Tüm restic/döküm container'ları sağlayıcı katmanıyla seçili sunucunun Docker'ında açılır (`runThrowaway`, `runThrowawayStream` — `AGENT_PROTOCOL=3`). İndirme (download) yalnız yerel sunucuda.

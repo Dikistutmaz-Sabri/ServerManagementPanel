@@ -12,11 +12,17 @@ Biçim:
 
 ---
 
-## 2026-10-14 22:40 — v1.13.2 yayınlandı: ilk native ajan yayını, merkez deploy, Pi kendini güncelledi
-- CI logu (`gh auth login` sonrası): agent-release v1.13.1'de `TestHataMetinleriMerkezleUyumlu` düştü — test `power.cancel`'ı gerçekten çalıştırıyordu, runner'da `shutdown` vardı. Düzeltme `helper.commandPath` (+ `hint.ts` `#` filtresi) → commit `5a27d1d`; `set-version.sh patch --commit` → `67b99be` + `v1.13.2`; push.
-- İş akışları v1.13.2: agent-release ✓ (5 ikili, SHA256SUMS + .sig, install-agent.sh), Docker imajı ✓, CI ✓. İmza bağımsız doğrulandı (OpenSSL, gömülü anahtar).
-- `deploy.sh` → merkez 1.13.2 sağlıklı; Pi native ajanı otomatik güncellemeyle v1.13.2'yi indirdi, imza/özet/selftest → yeniden başladı → merkez onayı (`state.json` done, `.prev` yedek). deploy.sh, bu 5 sn'lik `ECONNREFUSED` yüzünden 1 döndü; önceki panel imajı (`37a4942591b8`) elle silindi.
-- v1.13.1 etiketi kaldı (GHCR imajı var, GitHub yayını yok). `note.txt` ve `host-helper/__pycache__/` commit dışı.
+## 2026-11-03 21:52 — Yedekleme: panel dışı yedeklere çalıştır/durdur + ilerleme/log; rclone konumu; tank snapshot özel işi
+- Panel restic: rclone konumu "Google Drive" (`rclone:gdrive:Backups/dietpi-restic`, env şifreli — container içinde MASTER_KEY ile yazıldı, değerler görülmedi), `backup.restic_image = panel-restic-rclone:0.19.1` (yerel imaj: restic 0.19.1 + apk rclone; resmi imajda rclone YOK → rclone konumu "didn't find section" hatası verir). Restic parolası host'ta `/root/backup-scripts/RESTIC-PASSWORD.txt`. Sihirbazın açtığı boş "gdrive" konumu silindi, işler #1'e taşındı. Özel iş #4 "tank verileri (ZFS snapshot)".
+- Kod: `src/app/api/backup/offsite/[id]/route.ts` (yeni), `offsite-report.ts` (`offsiteUnit`, `progress`, `log`; +3 test), `OffsiteSection.tsx` (butonlar, ilerleme, log, 30 sn tazeleme), locale'ler. Host: `panel-control.conf` drop-in'leri, `zfs-cleanup.sh`, `panel-snapshot.{sh,service,timer}`, rapor betiği (ilerleme/log/flock/--auto), `backup-report.timer` 5 dk.
+- DB değişikliklerinden önce kopyalar: `/app/data/backups/pre-claude-*.db`.
+- Denetim: typecheck, lint (değişenler), npm test 602/602, i18n:check/scan ✓. Commit edilmedi.
+
+## 2026-10-31 07:20 — Yedekleme: panel dışı yedekleri izleme kartı + alarm
+- Sunucudaki rclone/ZFS yedekleri (ZFS → Drive haftalık, SD imajı → Drive aylık, DB dökümü gecelik; `/root/backup-scripts/`) panelde izlensin diye: host'ta `offsite-report.py` → `reports/offsite-backup.json`; panelde Genel bakış'a "Sunucu betikleriyle alınan yedekler" kartı (iş başına durum, son başarılı, sonraki, boyut, kopya sayısı, Drive kotası) ve alarmlar (`offsiteConditions`).
+- Yeni: `src/lib/backup/offsite-report.ts` (+test), `offsite.ts`, `src/components/backup/OffsiteSection.tsx`; değişen: `overview.ts` (`backupPageData`), `api/backup/route.ts`, `backup/page.tsx`, `BackupPage.tsx`, `OverviewTab.tsx`, `alerts/conditions.ts`, `agent/ops.ts`, locale'ler (tr/en/de). Ayrıntı `backup.md`.
+- Host: yedek betikleri artık hatada 1 ile çıkıyor (önce hep 0 → systemd başarılı sanıyordu); `backup-*.service.d/panel-report.conf`, `backup-report.{service,timer}`.
+- Denetim: typecheck, lint (değişen dosyalar), npm test 599/599, i18n:check, i18n:scan ✓. Commit edilmedi. Bu sunucuda `docker compose build panel` + `up -d` ile canlıda (healthy, loglar temiz); kart tarayıcıda görsel olarak denenmedi.
 
 ## 2026-10-14 17:20 — Push + v1.13.1 etiketi; agent-release başarısız (neden bilinmiyor)
 - `15c59cd` (güvenlik düzeltmeleri) commit; `main` push; `v1.13.1` etiketi push. Merkez `15c59cd` ile yeniden deploy (sağlıklı).

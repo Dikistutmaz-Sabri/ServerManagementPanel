@@ -41,6 +41,7 @@ import { ownImage } from "@/lib/host/self";
 import { startUpdate, updateStatus } from "@/lib/selfupdate";
 import { localHostAccounts } from "@/lib/host/users";
 import { localOsUpdateReport } from "@/lib/updates/os";
+import { localOffsiteReport } from "@/lib/backup/offsite";
 
 import { appVersion } from "@/lib/env";
 import { serverT } from "@/lib/i18n/runtime";
@@ -179,6 +180,7 @@ export const AGENT_OPS: Record<string, AgentOp> = {
   "host.listDirs": { kind: "call", run: (args) => localListHostDirs(String(args[0] ?? "/")) },
   "host.dirExists": { kind: "call", run: (args) => localHostDirExists(String(args[0] ?? "/")) },
   "updates.osReport": { kind: "call", run: () => localOsUpdateReport() },
+  "backup.offsiteReport": { kind: "call", run: () => localOffsiteReport() },
   "backup.scanDir": { kind: "call", run: (args) => scanWatchDir(String(args[0] ?? "")) },
   // Dosya yöneticisi: yol denetimi (izinli kökler, gizli dosyalar) ajanda da
   // aynı `checkPath` ile yapılır; kökler merkezin gönderdiği ayar katmanından.
