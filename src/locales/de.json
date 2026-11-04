@@ -1909,7 +1909,7 @@
   "console.confirmRun": "Wird auf dem Server ausgeführt:\n\n  {command}",
   "console.title": "Konsole",
   "console.intro": "Befehle werden als Root über den Hilfsdienst auf dem Host ausgeführt, und es werden nur diejenigen akzeptiert, die in der Zulassungsliste aktiviert sind. Jeder Befehl wird separat ausgeführt – es gibt keine gemeinsame Shell-Sitzung, {cd} hat keinen Einfluss auf den nächsten Befehl, und interaktive Befehle ({top}, {nano}) laufen ohne Antwort ab.",
-  "console.confirmUpdate": "Die Pakete des Servers werden aktualisiert:\n\n  apt-get update\n  apt-get -y upgrade\n\nDies kann einige Minuten dauern. Schließen Sie die Seite bitte nicht.",
+  "console.confirmUpdate": "Die Pakete des Servers werden aktualisiert:\n\n  sudo apt update\n  sudo apt -y upgrade\n\nDies kann einige Minuten dauern. Schließen Sie die Seite bitte nicht.",
   "console.updateServer": "Server aktualisieren",
   "console.run": "Laufen",
   "console.emptyOutput": "Die Ausgabe wird hier angezeigt. Wählen Sie eine Voreinstellung aus oder geben Sie unten einen Befehl ein.",

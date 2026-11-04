@@ -1909,7 +1909,7 @@
   "console.confirmRun": "Will run on the server:\n\n  {command}",
   "console.title": "Console",
   "console.intro": "Commands run as root through the helper service on the host, and only those enabled on the allow list are accepted. Each command runs separately — there is no shared shell session, {cd} does not affect the next command, and interactive commands ({top}, {nano}) time out without responding.",
-  "console.confirmUpdate": "The server's packages will be updated:\n\n  apt-get update\n  apt-get -y upgrade\n\nThis can take minutes. Do not close the page.",
+  "console.confirmUpdate": "The server's packages will be updated:\n\n  sudo apt update\n  sudo apt -y upgrade\n\nThis can take minutes. Do not close the page.",
   "console.updateServer": "Update server",
   "console.run": "Run",
   "console.emptyOutput": "Output appears here. Pick a preset or type a command below.",

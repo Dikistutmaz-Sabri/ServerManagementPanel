@@ -1909,7 +1909,7 @@
   "console.confirmRun": "Sunucuda çalıştırılacak:\n\n  {command}",
   "console.title": "Konsol",
   "console.intro": "Komutlar host'taki yardımcı servis üzerinden root olarak çalışır ve yalnızca izin listesinde açık olanlar kabul edilir. Her komut ayrı çalışır — ortak bir kabuk oturumu yoktur, {cd} sonraki komutu etkilemez ve etkileşimli komutlar ({top}, {nano}) yanıt vermeden zaman aşımına uğrar.",
-  "console.confirmUpdate": "Sunucudaki paketler güncellenecek:\n\n  apt-get update\n  apt-get -y upgrade\n\nDakikalar sürebilir. Sayfayı kapatma.",
+  "console.confirmUpdate": "Sunucudaki paketler güncellenecek:\n\n  sudo apt update\n  sudo apt -y upgrade\n\nDakikalar sürebilir. Sayfayı kapatma.",
   "console.updateServer": "Sunucuyu güncelle",
   "console.run": "Çalıştır",
   "console.emptyOutput": "Çıktı burada görünür. Bir kalıp seç ya da aşağıya komut yaz.",

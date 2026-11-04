@@ -153,13 +153,16 @@ def _project_dir(args):
 #: apt'yi etkileşimsiz çalıştırmak şart: bir yapılandırma sorusu soran
 #: apt-get, cevap veremeyeceğimiz için zaman aşımına kadar bekler.
 APT_OPTIONS = ["-y", "-o", "Dpkg::Options::=--force-confold"]
+#: Panelde "sudo apt" olarak görünür. Helper zaten root; sudo ortamı sıfırladığı
+#: için etkileşimsiz ayar (CONSOLE_ENV) sudo'nun KENDİ argümanı olarak verilir.
+SUDO_APT = ["/usr/bin/sudo", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt"]
 
 PRESETS = {
-    "apt.update": ["/usr/bin/apt-get", "update"],
+    "apt.update": SUDO_APT + ["update"],
     "apt.list_upgrades": ["/usr/bin/apt", "list", "--upgradable"],
-    "apt.upgrade": ["/usr/bin/apt-get"] + APT_OPTIONS + ["upgrade"],
-    "apt.full_upgrade": ["/usr/bin/apt-get"] + APT_OPTIONS + ["full-upgrade"],
-    "apt.autoremove": ["/usr/bin/apt-get"] + APT_OPTIONS + ["autoremove", "--purge"],
+    "apt.upgrade": SUDO_APT + APT_OPTIONS + ["upgrade"],
+    "apt.full_upgrade": SUDO_APT + APT_OPTIONS + ["full-upgrade"],
+    "apt.autoremove": SUDO_APT + APT_OPTIONS + ["autoremove", "--purge"],
     # Çıkış kodu 1 = dosya yok = yeniden başlatma gerekmiyor. Panel bunu
     # "hata" değil "gerek yok" diye okur.
     "reboot.required": ["/bin/cat", "/var/run/reboot-required"],

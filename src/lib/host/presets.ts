@@ -31,7 +31,7 @@ export type ConsolePreset = {
 export const CONSOLE_PRESETS: ConsolePreset[] = [
   {
     key: "apt.update",
-    command: "apt-get update",
+    command: "sudo apt update",
     mutates: false,
     hint: true,
   },
@@ -42,19 +42,19 @@ export const CONSOLE_PRESETS: ConsolePreset[] = [
   },
   {
     key: "apt.upgrade",
-    command: "apt-get -y upgrade",
+    command: "sudo apt -y upgrade",
     mutates: true,
     hint: true,
   },
   {
     key: "apt.full_upgrade",
-    command: "apt-get -y full-upgrade",
+    command: "sudo apt -y full-upgrade",
     mutates: true,
     hint: true,
   },
   {
     key: "apt.autoremove",
-    command: "apt-get -y autoremove --purge",
+    command: "sudo apt -y autoremove --purge",
     mutates: true,
   },
   {
