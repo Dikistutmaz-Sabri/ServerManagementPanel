@@ -3,7 +3,7 @@ import "server-only";
 import { getDockerProvider } from "@/lib/providers";
 import type { ExecResult, ThrowawaySpec } from "@/lib/providers/types";
 import { getNumber, getString } from "@/lib/settings";
-import { mountVolumeOptions, parseDf, REPO_MOUNT, repositoryUrl } from "./restic";
+import { looksLocked, mountVolumeOptions, parseDf, REPO_MOUNT, repositoryUrl } from "./restic";
 import type { RepoSecrets } from "./store/repos";
 
 /**
@@ -121,8 +121,31 @@ export async function resticShell(repo: RepoSecrets, script: string, options: Re
   return getDockerProvider().runThrowaway({ ...base, entrypoint: ["sh", "-c"] });
 }
 
+/**
+ * Bayat kilit kurtarma. Öldürülen bir restic (SIGKILL, elektrik kesintisi)
+ * depoda kilidini bırakır ve sonraki HER komut "already locked" ile düşer;
+ * kendiliğinden geçmez (2026-12-06 → 09: üç gün yedek alınamadı).
+ * `restic unlock` (--remove-all OLMADAN) yalnızca bayat kilitleri siler:
+ * 30 dakikadır yenilenmemiş olanları. Çalışan bir işlemin kilidi her 5 dakikada
+ * yenilendiği için ona dokunulmaz. Panel aynı depoya aynı anda iki iş
+ * göndermediğinden (queue.ts) tek bir deneme yeterli.
+ */
+async function unlockStale(repo: RepoSecrets): Promise<void> {
+  const result = await getDockerProvider()
+    .runThrowaway(await spec(repo, ["unlock"], { namePrefix: "panel-restic-unlock" }))
+    .catch(() => null);
+  if (result && result.exitCode === 0) console.warn(`[backup] "${repo.name}" konumunda bayat kilit kaldırıldı`);
+}
+
+function retriesAfterUnlock(args: string[]): boolean {
+  return args[0] !== "unlock" && args[0] !== "init";
+}
+
 /** Tek parça çalıştırma — kısa komutlar (snapshots, ls, stats, check). */
 export async function resticRun(repo: RepoSecrets, args: string[], options: ResticOptions = {}): Promise<ExecResult> {
+  const first = await getDockerProvider().runThrowaway(await spec(repo, args, options));
+  if (first.exitCode === 0 || !retriesAfterUnlock(args) || !looksLocked(first.output)) return first;
+  await unlockStale(repo);
   return getDockerProvider().runThrowaway(await spec(repo, args, options));
 }
 
@@ -140,11 +163,39 @@ export async function resticStream(
   args: string[],
   options: ResticOptions & { signal: AbortSignal; onLine: (line: string, stream: "stdout" | "stderr") => void },
 ): Promise<StreamResult> {
+  const first = await streamOnce(repo, args, options, true);
+  if (!first.lockedEarly) return first.result;
+  // Kilit hatası restic'in ilk saniyesinde, hiçbir iş yapılmadan gelir;
+  // satırlar tutuldu ve çağırana iletilmedi, yeniden deneme temiz başlar.
+  await unlockStale(repo);
+  const second = await streamOnce(repo, args, options, false);
+  return second.result;
+}
+
+async function streamOnce(
+  repo: RepoSecrets,
+  args: string[],
+  options: ResticOptions & { signal: AbortSignal; onLine: (line: string, stream: "stdout" | "stderr") => void },
+  holdForLock: boolean,
+): Promise<{ result: StreamResult; lockedEarly: boolean }> {
   const tail: string[] = [];
   let result: StreamResult = { exitCode: -1, cancelled: false, timedOut: false, tail };
+  // İlk birkaç satır (rclone uyarısı, "repo already locked..." vb.) kilit
+  // hatası mı diye anlaşılana kadar bekletiliyor.
+  const held: { text: string; stream: "stdout" | "stderr" }[] = [];
+  let holding = holdForLock && retriesAfterUnlock(args);
+  const release = () => {
+    holding = false;
+    for (const line of held.splice(0)) options.onLine(line.text, line.stream);
+  };
   for await (const event of getDockerProvider().runThrowawayStream(await spec(repo, args, options), options.signal)) {
     if (event.type === "line") {
-      options.onLine(event.text, event.stream);
+      if (holding) {
+        held.push({ text: event.text, stream: event.stream });
+        if (held.length > 20 || event.text.startsWith("{")) release();
+      } else {
+        options.onLine(event.text, event.stream);
+      }
       if (!event.text.includes('"message_type":"status"')) {
         tail.push(event.text);
         if (tail.length > 200) tail.shift();
@@ -153,7 +204,17 @@ export async function resticStream(
       result = { exitCode: event.exitCode, cancelled: event.cancelled, timedOut: event.timedOut, tail };
     }
   }
-  return result;
+  if (
+    holding &&
+    result.exitCode !== 0 &&
+    !result.cancelled &&
+    !result.timedOut &&
+    looksLocked(held.map((line) => line.text).join("\n"))
+  ) {
+    return { result, lockedEarly: true };
+  }
+  if (holding) release();
+  return { result, lockedEarly: false };
 }
 
 /**

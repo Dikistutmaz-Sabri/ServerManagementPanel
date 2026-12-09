@@ -667,6 +667,7 @@ export const liveDockerProvider: DockerProvider = {
 
   async runThrowaway(spec): Promise<ExecResult> {
     let containerId: string | null = null;
+    let exited = false;
 
     try {
       containerId = await createThrowaway(spec, (reference) => this.pullImage(reference));
@@ -677,6 +678,7 @@ export const liveDockerProvider: DockerProvider = {
         spec.timeoutMs,
         "POST",
       );
+      exited = waited.status === 200;
       const exitCode =
         waited.status === 200
           ? Number((JSON.parse(waited.body) as { StatusCode: number }).StatusCode)
@@ -692,6 +694,11 @@ export const liveDockerProvider: DockerProvider = {
       const streams = splitFrames(logs);
       return { exitCode, ...streams };
     } finally {
+      // Docker isteği yarıda koptuysa (soket zaman aşımı vb.) container hâlâ
+      // çalışıyor olabilir. Doğrudan `force` silme SIGKILL gönderir; restic
+      // kilidini bırakamaz ve depo günlerce kilitli kalır (2026-12-06'da
+      // canlıda yaşandı). Önce SIGTERM + 15 sn: restic kilidi temizleyip çıkar.
+      if (containerId && !exited) await stopThrowaway(containerId);
       if (containerId) await removeThrowaway(containerId);
     }
   },
@@ -844,6 +851,14 @@ async function startThrowaway(containerId: string): Promise<void> {
  * Silme başarısız olsa da asıl sonucu bastırmamalı: yedekleme bitti mi
  * sorusunun cevabı, geride kalan bir container'dan daha önemli.
  */
+async function stopThrowaway(containerId: string): Promise<void> {
+  try {
+    await request(`/containers/${containerId}/stop?t=15`, 60_000, "POST");
+  } catch (error) {
+    console.error(`[docker] geçici container durdurulamadı (${containerId.slice(0, 12)}):`, error);
+  }
+}
+
 async function removeThrowaway(containerId: string): Promise<void> {
   try {
     await request(`/containers/${containerId}?force=1&v=1`, 30_000, "DELETE");
