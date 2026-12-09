@@ -214,6 +214,30 @@ const discord: NotifyChannel = {
   },
 };
 
+// --- agentring ---------------------------------------------------------------
+//
+// Kendi barındırılan agentring rölesi: mesaj telefona bildirim olarak düşer,
+// telefondan cevaplanabilir. API anahtarı rölenin ajan anahtarı (`ak_…`).
+
+const agentring: NotifyChannel = {
+  key: "agentring",
+  label: "agentring",
+  problem() {
+    return missing([
+      [serverT("notify.missing.serverUrl"), getString("notify.agentring.url")],
+      ["API key", getString("notify.agentring.api_key")],
+    ]);
+  },
+  async send(message) {
+    const base = normalizeBaseUrl(getString("notify.agentring.url"));
+    await postJson(
+      `${base}/v1/messages`,
+      { text: plainText(message).slice(0, 4000) },
+      { authorization: `Bearer ${getString("notify.agentring.api_key").trim()}` },
+    );
+  },
+};
+
 // --- E-posta ---------------------------------------------------------------
 
 const email: NotifyChannel = {
@@ -258,6 +282,7 @@ export const notifyChannels: NotifyChannel[] = [
   homeAssistant,
   ntfy,
   discord,
+  agentring,
   email,
 ];
 

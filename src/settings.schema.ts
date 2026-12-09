@@ -853,6 +853,11 @@ export const settingDefs: SettingDef[] = [
     { key: "token", type: "secret" },
   ]),
   ...notifyChannel("discord", [{ key: "webhook", type: "secret" }]),
+  // agentring: telefona mesaj (röle API'si, POST /v1/messages).
+  ...notifyChannel("agentring", [
+    { key: "url", type: "string" },
+    { key: "api_key", type: "secret" },
+  ]),
   ...notifyChannel("email", [
     { key: "smtp_host", type: "string" },
     { key: "smtp_port", type: "int", default: 587 },
